@@ -2,21 +2,23 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Logger } from "pino";
-import {
-  StoredScheduleSchema,
-  type ScheduleTarget,
-  type StoredSchedule,
-} from "@getpaseo/protocol/schedule/types";
+import { z } from "zod";
+import { StoredScheduleSchema, type ScheduleTarget } from "@getpaseo/protocol/schedule/types";
 import { writeJsonFileAtomic } from "../atomic-file.js";
+
+const ScheduleRecordSchema = StoredScheduleSchema.extend({
+  queuedRunId: z.string().optional(),
+});
+export type ScheduleRecord = z.infer<typeof ScheduleRecordSchema>;
 
 function generateScheduleId(): string {
   return randomBytes(4).toString("hex");
 }
 
-type ScheduleUpdater = (schedule: StoredSchedule) => StoredSchedule | Promise<StoredSchedule>;
+type ScheduleUpdater = (schedule: ScheduleRecord) => ScheduleRecord | Promise<ScheduleRecord>;
 
 interface ScheduleNameTargetUpsert {
-  create: () => Omit<StoredSchedule, "id"> | Promise<Omit<StoredSchedule, "id">>;
+  create: () => Omit<ScheduleRecord, "id"> | Promise<Omit<ScheduleRecord, "id">>;
   update: ScheduleUpdater;
 }
 
@@ -75,7 +77,7 @@ function nameTargetIdentityKey(name: string, target: ScheduleTarget): string {
 }
 
 function matchesNameAndTarget(
-  schedule: StoredSchedule,
+  schedule: ScheduleRecord,
   name: string,
   target: ScheduleTarget,
 ): boolean {
@@ -90,14 +92,14 @@ function matchesNameAndTarget(
 
 function parseStoredSchedule(
   content: string,
-): { success: true; data: StoredSchedule } | { success: false; error: unknown } {
+): { success: true; data: ScheduleRecord } | { success: false; error: unknown } {
   let json: unknown;
   try {
     json = JSON.parse(content);
   } catch (error) {
     return { success: false, error };
   }
-  return StoredScheduleSchema.safeParse(json);
+  return ScheduleRecordSchema.safeParse(json);
 }
 
 export class ScheduleStore {
@@ -120,7 +122,7 @@ export class ScheduleStore {
 
   // The service lists schedules on every tick, so a file that is not a valid schedule is
   // reported when it first appears rather than once per second.
-  async list(): Promise<StoredSchedule[]> {
+  async list(): Promise<ScheduleRecord[]> {
     await this.ensureDir();
     const entries = await readdir(this.dir, { withFileTypes: true });
     const files = await Promise.all(
@@ -131,7 +133,7 @@ export class ScheduleStore {
           return { filePath, parsed: parseStoredSchedule(await readFile(filePath, "utf-8")) };
         }),
     );
-    const schedules: StoredSchedule[] = [];
+    const schedules: ScheduleRecord[] = [];
     const invalidFiles = new Set<string>();
     for (const { filePath, parsed } of files) {
       if (parsed.success) {
@@ -147,11 +149,11 @@ export class ScheduleStore {
     return schedules.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
   }
 
-  async get(id: string): Promise<StoredSchedule | null> {
+  async get(id: string): Promise<ScheduleRecord | null> {
     await this.ensureDir();
     try {
       const content = await readFile(this.filePath(id), "utf-8");
-      return StoredScheduleSchema.parse(JSON.parse(content));
+      return ScheduleRecordSchema.parse(JSON.parse(content));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return null;
@@ -160,13 +162,13 @@ export class ScheduleStore {
     }
   }
 
-  async create(schedule: Omit<StoredSchedule, "id">): Promise<StoredSchedule> {
-    const created = StoredScheduleSchema.parse({ ...schedule, id: generateScheduleId() });
+  async create(schedule: Omit<ScheduleRecord, "id">): Promise<ScheduleRecord> {
+    const created = ScheduleRecordSchema.parse({ ...schedule, id: generateScheduleId() });
     await this.write(created);
     return created;
   }
 
-  async update(id: string, updater: ScheduleUpdater): Promise<StoredSchedule | null> {
+  async update(id: string, updater: ScheduleUpdater): Promise<ScheduleRecord | null> {
     return this.serializeScheduleMutation(id, async () => {
       const current = await this.get(id);
       if (!current) {
@@ -179,9 +181,25 @@ export class ScheduleStore {
       if (next.id !== id) {
         throw new Error(`Schedule update cannot change id: ${id}`);
       }
-      const updated = StoredScheduleSchema.parse(next);
+      const updated = ScheduleRecordSchema.parse(next);
       await this.write(updated);
       return updated;
+    });
+  }
+
+  async dispatchQueuedRun(
+    id: string,
+    runId: string,
+    dispatch: (schedule: ScheduleRecord) => boolean,
+  ): Promise<void> {
+    await this.serializeScheduleMutation(id, async () => {
+      const current = await this.get(id);
+      if (!current || current.queuedRunId !== runId) return;
+
+      // Persist the dispatch boundary before starting the provider. After a crash,
+      // recovery can only retry a run that is still marked queued.
+      await this.write({ ...current, queuedRunId: undefined });
+      if (!dispatch(current)) await this.write(current);
     });
   }
 
@@ -189,7 +207,7 @@ export class ScheduleStore {
     name: string,
     target: ScheduleTarget,
     options: ScheduleNameTargetUpsert,
-  ): Promise<StoredSchedule> {
+  ): Promise<ScheduleRecord> {
     const identity = nameTargetIdentityKey(name, target);
     return this.serializeIdentityMutation(identity, async () => {
       while (true) {
@@ -197,7 +215,7 @@ export class ScheduleStore {
           matchesNameAndTarget(schedule, name, target),
         );
         if (!existing) {
-          const created = StoredScheduleSchema.parse({
+          const created = ScheduleRecordSchema.parse({
             ...(await options.create()),
             id: generateScheduleId(),
           });
@@ -216,7 +234,7 @@ export class ScheduleStore {
     });
   }
 
-  private async write(schedule: StoredSchedule): Promise<void> {
+  private async write(schedule: ScheduleRecord): Promise<void> {
     await this.ensureDir();
     await writeJsonFileAtomic(this.filePath(schedule.id), schedule);
   }
@@ -264,7 +282,7 @@ export class ScheduleStore {
     name: string,
     target: ScheduleTarget,
     updater: ScheduleUpdater,
-  ): Promise<StoredSchedule | null> {
+  ): Promise<ScheduleRecord | null> {
     return this.serializeScheduleMutation(id, async () => {
       const current = await this.get(id);
       if (!current || !matchesNameAndTarget(current, name, target)) {
@@ -274,7 +292,7 @@ export class ScheduleStore {
       if (next.id !== id) {
         throw new Error(`Schedule update cannot change id: ${id}`);
       }
-      const updated = StoredScheduleSchema.parse(next);
+      const updated = ScheduleRecordSchema.parse(next);
       if (!matchesNameAndTarget(updated, name, target)) {
         throw new Error("Updated schedule does not match requested identity");
       }

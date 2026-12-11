@@ -3015,9 +3015,38 @@ export class AgentManager {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<AgentRunResult> {
-    const events = this.streamAgent(agentId, prompt, options);
+    const result = await this.collectAgentRun(this.streamAgent(agentId, prompt, options));
+    const agent = this.requireAgent(agentId);
+    const sessionId = agent.persistence?.sessionId;
+    if (!sessionId) {
+      throw new Error(`Agent ${agentId} has no persistence.sessionId after run completed`);
+    }
+    return { sessionId, ...result };
+  }
+
+  /** Reserve a turn synchronously, or decline before any provider dispatch. */
+  tryRunAgentTurn(
+    agentId: string,
+    prompt: AgentPromptInput,
+    options: AgentRunOptions,
+  ): Promise<Omit<AgentRunResult, "sessionId">> | null {
+    const agent = this.agents.get(agentId);
+    if (
+      !agent?.session ||
+      this.collectingRuntimes.has(agentId) ||
+      this.historySessions.has(agent.session) ||
+      this.lifecycleMutationTails.has(agentId) ||
+      this.hasInFlightRun(agentId)
+    ) {
+      return null;
+    }
+    return this.collectAgentRun(this.streamAgent(agentId, prompt, options));
+  }
+
+  private async collectAgentRun(
+    events: AsyncGenerator<AgentStreamEvent>,
+  ): Promise<Omit<AgentRunResult, "sessionId">> {
     const timeline: AgentTimelineItem[] = [];
-    let finalText = "";
     let usage: AgentUsage | undefined;
     let canceled = false;
 
@@ -3033,16 +3062,8 @@ export class AgentManager {
       }
     }
 
-    finalText = this.getLastAssistantMessageFromTimeline(timeline) ?? "";
-
-    const agent = this.requireAgent(agentId);
-    const sessionId = agent.persistence?.sessionId;
-    if (!sessionId) {
-      throw new Error(`Agent ${agentId} has no persistence.sessionId after run completed`);
-    }
     return {
-      sessionId,
-      finalText,
+      finalText: this.getLastAssistantMessageFromTimeline(timeline) ?? "",
       usage,
       timeline,
       canceled,
@@ -3198,7 +3219,7 @@ export class AgentManager {
     }
   }
 
-  private async ensureInteractiveSession(agentId: string): Promise<ActiveManagedAgent> {
+  async ensureInteractiveSession(agentId: string): Promise<ActiveManagedAgent> {
     const agent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(agent.session)) {
       await this.runLifecycleMutation(agentId, () =>
