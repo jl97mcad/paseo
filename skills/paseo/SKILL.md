@@ -107,6 +107,8 @@ Omit absent values. Do not remember a selected profile or infer drift later; a p
 
 If no profile fits, or no profiles are configured, use the provider discovery tools below rather than guessing. Tell the user when you fall back because no configured profile fits.
 
+**Account or model exhaustion.** When a configured provider or account refuses work because it is out of quota, credits or capacity, exclude that account for the episode and launch on the eligible configured fallback (F-04, D-04) instead of retrying the exhausted one. Verify the replacement actually started, and record which fallback was used.
+
 **`list_providers`** — compact provider availability and modes.
 
 **`list_models`** — full model list for one provider. Use only when you need model IDs or thinking options; the list can be large.
