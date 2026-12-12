@@ -722,7 +722,140 @@ describe("ScheduleService", () => {
     );
   });
 
-  test("delivers agent-target schedules through the steer-or-interrupt path", async () => {
+  test.each(["deliver", "pause", "edit", "expire", "restart during dispatch"] as const)(
+    "keeps a due agent-target run queued during an active turn: %s",
+    async (outcome) => {
+      const activeStarted = Promise.withResolvers<void>();
+      const activeFinished = Promise.withResolvers<void>();
+      const scheduledStarted = Promise.withResolvers<void>();
+      const scheduledFinished = Promise.withResolvers<void>();
+      const prompts: AgentPromptInput[] = [];
+      const interrupt = vi.fn();
+      const manager = new AgentManager({
+        logger: createTestLogger(),
+        clients: createTestAgentClients({
+          onStartTurn(prompt) {
+            prompts.push(prompt);
+            if (prompt === "active work") activeStarted.resolve();
+            else scheduledStarted.resolve();
+          },
+          async beforeTurnComplete(prompt) {
+            if (prompt === "active work") await activeFinished.promise;
+            else if (outcome === "restart during dispatch") await scheduledFinished.promise;
+          },
+          onInterrupt: interrupt,
+        }),
+        registry: agentStorage,
+      });
+      const agent = await manager.createAgent({ provider: "claude", cwd: tempDir }, undefined, {
+        workspaceId: undefined,
+      });
+      const options = {
+        paseoHome: tempDir,
+        logger: createTestLogger(),
+        agentManager: manager,
+        agentStorage,
+        providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+        now: () => now,
+      };
+      const service = createScheduleService(options);
+      const schedule = await service.create({
+        prompt: "Check scheduled work",
+        cadence: { type: "every", everyMs: 60_000 },
+        target: { type: "agent", agentId: agent.id },
+        maxRuns: 1,
+        expiresAt: outcome === "expire" ? "2026-01-01T00:01:30.000Z" : undefined,
+        runOnCreate: false,
+      });
+      const activeRun = manager.runAgent(agent.id, "active work");
+      await activeStarted.promise;
+      const restarted = createScheduleService(options);
+      try {
+        now = new Date("2026-01-01T00:01:00.000Z");
+        await service.tick();
+        const queued = await service.inspect(schedule.id);
+        expect(queued.runs).toHaveLength(1);
+        expect(queued.runs[0]?.status, queued.runs[0]?.error ?? "").toBe("running");
+        await restarted.start();
+        await restarted.stop();
+        await restarted.tick();
+        expect((await restarted.inspect(schedule.id)).runs).toEqual(queued.runs);
+        expect(prompts).toEqual(["active work"]);
+        expect(interrupt).not.toHaveBeenCalled();
+
+        if (outcome === "pause" || outcome === "edit" || outcome === "expire") {
+          if (outcome === "pause") await restarted.pause(schedule.id);
+          if (outcome === "edit") {
+            // The edit uses the same clock instant as the claim.
+            await restarted.update({ id: schedule.id, prompt: "Use new prompt", maxRuns: 2 });
+          }
+          if (outcome === "expire") now = new Date("2026-01-01T00:01:30.000Z");
+          activeFinished.resolve();
+          await activeRun;
+          await restarted.tick();
+          const discarded = await restarted.inspect(schedule.id);
+          const expectedStatus = { pause: "paused", edit: "active", expire: "completed" };
+          expect(discarded.status).toBe(expectedStatus[outcome]);
+          expect(discarded.runs).toEqual([
+            expect.objectContaining({
+              id: queued.runs[0]?.id,
+              status: "failed",
+              error: expect.stringMatching(/before the queued run started/),
+            }),
+          ]);
+          expect(prompts).toEqual(["active work"]);
+          return;
+        }
+
+        activeFinished.resolve();
+        await activeRun;
+        const delivery = Promise.all([restarted.tick(), restarted.tick()]);
+        if (outcome === "restart during dispatch") {
+          try {
+            await scheduledStarted.promise;
+            const recovered = createScheduleService(options);
+            await recovered.start();
+            await recovered.stop();
+            await recovered.tick();
+            expect((await recovered.inspect(schedule.id)).runs).toEqual([
+              expect.objectContaining({
+                id: queued.runs[0]?.id,
+                status: "failed",
+                error: "Daemon restarted before the scheduled run completed",
+              }),
+            ]);
+            expect(prompts).toHaveLength(2);
+          } finally {
+            scheduledFinished.resolve();
+            await delivery;
+          }
+          return;
+        }
+        await delivery;
+        const delivered = await restarted.inspect(schedule.id);
+        expect(delivered.status).toBe("completed");
+        expect(delivered.runs).toEqual([
+          expect.objectContaining({
+            id: queued.runs[0]?.id,
+            status: "succeeded",
+            agentId: agent.id,
+            output: expect.any(String),
+          }),
+        ]);
+        expect(prompts).toEqual([
+          "active work",
+          expect.stringContaining(`run=${queued.runs[0]?.id}).\nCheck scheduled work`),
+        ]);
+        expect(interrupt).not.toHaveBeenCalled();
+      } finally {
+        activeFinished.resolve();
+        await activeRun;
+        await restarted.stop();
+      }
+    },
+  );
+
+  test("delivers manual agent-target schedules through the steer-or-interrupt path", async () => {
     const manager = new AgentManager({
       logger: createTestLogger(),
       clients: createTestAgentClients(),
