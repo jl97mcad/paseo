@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { AgentManager } from "../agent/agent-manager.js";
-import type { AgentSessionConfig } from "../agent/agent-sdk-types.js";
+import type { AgentRunResult, AgentSessionConfig } from "../agent/agent-sdk-types.js";
 import type { AgentStorage } from "../agent/agent-storage.js";
 import { curateAgentActivity } from "../agent/activity-curator.js";
 import { ensureAgentLoaded } from "../agent/agent-loading.js";
@@ -13,7 +13,7 @@ import { resolveCreateAgentTitles } from "../agent/create-agent-title.js";
 import { type BoundCreateAgentCommand, formatProviderModel } from "../agent/create-agent/create.js";
 import type { PersistedWorkspaceRecord } from "../workspace-registry.js";
 import type { CreatePaseoWorktreeWorkflowResult } from "../worktree-session.js";
-import { ScheduleStore } from "./store.js";
+import { type ScheduleRecord, ScheduleStore } from "./store.js";
 import { computeNextRunAt, validateScheduleCadence } from "./cron.js";
 import { foldFeatureValues } from "../agent/option-controls.js";
 import type {
@@ -171,16 +171,36 @@ function shouldCompleteSchedule(schedule: StoredSchedule, now: Date): boolean {
   return countCompletedRuns(schedule) >= schedule.maxRuns;
 }
 
-function requireSchedule(schedule: StoredSchedule | null, id: string): StoredSchedule {
+function requireSchedule<T extends StoredSchedule>(schedule: T | null, id: string): T {
   if (!schedule) {
     throw new ScheduleNotFoundError(id);
   }
   return schedule;
 }
 
-function completeSchedule(schedule: StoredSchedule, now: Date): StoredSchedule {
+function discardQueuedRun(schedule: ScheduleRecord, now: Date, error: string): ScheduleRecord {
+  if (!schedule.queuedRunId) return schedule;
+  const endedAt = now.toISOString();
   return {
     ...schedule,
+    queuedRunId: undefined,
+    lastRunAt: endedAt,
+    runs: schedule.runs.map((run) =>
+      run.id === schedule.queuedRunId ? { ...run, status: "failed", endedAt, error } : run,
+    ),
+  };
+}
+
+function publicSchedule({
+  queuedRunId: _queuedRunId,
+  ...schedule
+}: ScheduleRecord): StoredSchedule {
+  return schedule;
+}
+
+function completeSchedule(schedule: ScheduleRecord, now: Date): ScheduleRecord {
+  return {
+    ...discardQueuedRun(schedule, now, "Schedule completed before the queued run started"),
     status: "completed",
     nextRunAt: null,
     pausedAt: null,
@@ -241,6 +261,8 @@ type ScheduleAgentManager = Pick<
     | "hydrateTimelineFromProvider"
     | "resumeAgentFromPersistence"
     | "runAgent"
+    | "tryRunAgentTurn"
+    | "ensureInteractiveSession"
     | "waitForAgentEvent"
     | "waitForAgentClose"
   >;
@@ -285,6 +307,7 @@ export class ScheduleService {
     schedule: StoredSchedule,
     runId: string,
   ) => Promise<ScheduleExecutionResult>;
+  private readonly queueAgentRuns: boolean;
   private readonly runningScheduleIds = new Set<string>();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -298,6 +321,7 @@ export class ScheduleService {
     this.createPaseoWorktreeWorkspace = options.createPaseoWorktreeWorkspace;
     this.archiveWorkspace = options.archiveWorkspace;
     this.now = options.now ?? (() => new Date());
+    this.queueAgentRuns = options.runner === undefined;
     this.runner = options.runner ?? ((schedule, runId) => this.executeSchedule(schedule, runId));
   }
 
@@ -386,7 +410,7 @@ export class ScheduleService {
         const runOnCreate = input.runOnCreate ?? cadence.type === "every";
         const nextRunAt = runOnCreate ? now : computeNextRunAt(cadence, now);
         return {
-          ...current,
+          ...discardQueuedRun(current, now, "Schedule replaced before the queued run started"),
           name,
           prompt,
           cadence,
@@ -403,12 +427,11 @@ export class ScheduleService {
   }
 
   async list(): Promise<StoredSchedule[]> {
-    return this.store.list();
+    return (await this.store.list()).map(publicSchedule);
   }
 
   async inspect(id: string): Promise<StoredSchedule> {
-    const schedule = await this.store.get(id);
-    return requireSchedule(schedule, id);
+    return publicSchedule(requireSchedule(await this.store.get(id), id));
   }
 
   async logs(id: string): Promise<ScheduleRun[]> {
@@ -426,7 +449,7 @@ export class ScheduleService {
       }
       const now = this.now();
       return {
-        ...schedule,
+        ...discardQueuedRun(schedule, now, "Schedule paused before the queued run started"),
         status: "paused" as const,
         nextRunAt: null,
         pausedAt: now.toISOString(),
@@ -459,7 +482,7 @@ export class ScheduleService {
   async update(input: UpdateScheduleInput): Promise<StoredSchedule> {
     const next = await this.store.update(input.id, async (schedule) => {
       const now = this.now();
-      let updated: StoredSchedule = schedule;
+      let updated: ScheduleRecord = schedule;
 
       if (input.prompt !== undefined) {
         updated = { ...updated, prompt: normalizePrompt(input.prompt) };
@@ -496,6 +519,11 @@ export class ScheduleService {
         updated = { ...updated, expiresAt: input.expiresAt };
       }
 
+      updated = discardQueuedRun(updated, now, "Schedule edited before the queued run started");
+      if (schedule.queuedRunId && updated.status === "active") {
+        if (shouldCompleteSchedule(updated, now)) return completeSchedule(updated, now);
+        updated.nextRunAt ??= computeNextRunAt(updated.cadence, now).toISOString();
+      }
       return { ...updated, updatedAt: now.toISOString() };
     });
     return requireSchedule(next, input.id);
@@ -557,11 +585,11 @@ export class ScheduleService {
   }
 
   async runOnce(id: string): Promise<StoredSchedule> {
-    const schedule = await this.inspect(id);
+    const schedule = requireSchedule(await this.store.get(id), id);
     if (schedule.status === "completed") {
       throw new ScheduleStateConflictError(`Schedule ${id} is already completed`);
     }
-    if (this.runningScheduleIds.has(id)) {
+    if (this.runningScheduleIds.has(id) || schedule.queuedRunId) {
       throw new ScheduleStateConflictError(`Schedule ${id} is already running`);
     }
     await this.runSchedule(schedule, this.now(), { manual: true });
@@ -572,12 +600,14 @@ export class ScheduleService {
     const now = this.now();
     const schedules = await this.store.list();
     for (const schedule of schedules) {
-      if (schedule.status !== "active" || !schedule.nextRunAt) {
+      if (schedule.status !== "active" || this.runningScheduleIds.has(schedule.id)) {
         continue;
       }
-      if (this.runningScheduleIds.has(schedule.id)) {
+      if (schedule.queuedRunId) {
+        await this.runSchedule(schedule, now);
         continue;
       }
+      if (!schedule.nextRunAt) continue;
       if (shouldCompleteSchedule(schedule, now)) {
         await this.completeScheduleIfDue(schedule.id, now);
         continue;
@@ -621,7 +651,9 @@ export class ScheduleService {
       let updated = { ...current };
       let dirty = false;
 
-      const runningIndex = updated.runs.findIndex((run) => run.status === "running");
+      const runningIndex = updated.runs.findIndex(
+        (run) => run.status === "running" && run.id !== updated.queuedRunId,
+      );
       if (runningIndex !== -1) {
         const runs = [...updated.runs];
         const runningRun = runs[runningIndex];
@@ -713,7 +745,7 @@ export class ScheduleService {
   }
 
   private async runSchedule(
-    schedule: StoredSchedule,
+    schedule: ScheduleRecord,
     now: Date,
     options?: { manual?: boolean },
   ): Promise<void> {
@@ -722,7 +754,7 @@ export class ScheduleService {
     this.runningScheduleIds.add(schedule.id);
     try {
       let runId: string;
-      let scheduleWithRun: StoredSchedule;
+      let scheduleWithRun: ScheduleRecord;
       if (manual) {
         runId = randomUUID();
         const runningRun: ScheduleRun = {
@@ -736,6 +768,9 @@ export class ScheduleService {
           error: null,
         };
         scheduleWithRun = await this.appendRunningRun(schedule.id, runningRun);
+      } else if (schedule.queuedRunId) {
+        runId = schedule.queuedRunId;
+        scheduleWithRun = schedule;
       } else {
         const claimed = await this.claimDueRun(schedule.id, now);
         if (!claimed) {
@@ -745,7 +780,11 @@ export class ScheduleService {
       }
 
       try {
-        const result = await this.runner(scheduleWithRun, runId);
+        const result =
+          scheduleWithRun.queuedRunId === runId
+            ? await this.executeQueuedRun(scheduleWithRun, runId)
+            : await this.runner(scheduleWithRun, runId);
+        if (!result) return;
         await this.finishRun({
           scheduleId: schedule.id,
           runId,
@@ -776,11 +815,12 @@ export class ScheduleService {
   private async claimDueRun(
     scheduleId: string,
     now: Date,
-  ): Promise<{ schedule: StoredSchedule; runId: string } | null> {
-    let claimed: { schedule: StoredSchedule; runId: string } | null = null;
+  ): Promise<{ schedule: ScheduleRecord; runId: string } | null> {
+    let claimed: { schedule: ScheduleRecord; runId: string } | null = null;
     const updatedSchedule = await this.store.update(scheduleId, (schedule) => {
       if (
         schedule.status !== "active" ||
+        schedule.queuedRunId ||
         !schedule.nextRunAt ||
         shouldCompleteSchedule(schedule, now) ||
         new Date(schedule.nextRunAt).getTime() > now.getTime()
@@ -812,8 +852,9 @@ export class ScheduleService {
         output: null,
         error: null,
       };
-      const updated: StoredSchedule = {
+      const updated: ScheduleRecord = {
         ...schedule,
+        queuedRunId: this.queueAgentRuns && schedule.target.type === "agent" ? runId : undefined,
         nextRunAt,
         updatedAt: now.toISOString(),
         runs: [...schedule.runs, runningRun],
@@ -848,6 +889,9 @@ export class ScheduleService {
     manual: boolean;
   }): Promise<void> {
     const updatedSchedule = await this.store.update(params.scheduleId, (schedule) => {
+      if (!schedule.runs.some((run) => run.id === params.runId && run.status === "running")) {
+        return schedule;
+      }
       const now = this.now();
       const completedRuns = schedule.runs.map((run) =>
         run.id === params.runId
@@ -861,8 +905,9 @@ export class ScheduleService {
             }
           : run,
       );
-      let updated: StoredSchedule = {
+      let updated: ScheduleRecord = {
         ...schedule,
+        queuedRunId: schedule.queuedRunId === params.runId ? undefined : schedule.queuedRunId,
         runs: completedRuns,
         lastRunAt: now.toISOString(),
         updatedAt: now.toISOString(),
@@ -903,6 +948,68 @@ export class ScheduleService {
     requireSchedule(updatedSchedule, params.scheduleId);
   }
 
+  private async executeQueuedRun(
+    schedule: ScheduleRecord,
+    runId: string,
+  ): Promise<ScheduleExecutionResult | null> {
+    if (schedule.target.type !== "agent") {
+      throw new Error(`Schedule ${schedule.id} target changed during execution`);
+    }
+    const { agentId } = schedule.target;
+    if (shouldCompleteSchedule(schedule, this.now())) {
+      throw new Error("Schedule expired before the queued run started");
+    }
+    if (this.agentManager.hasInFlightRun(agentId)) return null;
+    await this.loadScheduleAgent(agentId);
+    await this.agentManager.reloadStalePluginSession(agentId);
+    await this.agentManager.ensureInteractiveSession(agentId);
+
+    const dispatch: { result?: Promise<ScheduleExecutionResult> } = {};
+    await this.store.dispatchQueuedRun(schedule.id, runId, (current) => {
+      if (shouldCompleteSchedule(current, this.now())) {
+        throw new Error("Schedule expired before the queued run started");
+      }
+      const prompt = formatSystemNotificationPrompt(buildScheduleFireBody(current, runId));
+      const run = this.agentManager.tryRunAgentTurn(agentId, prompt, { clientMessageId: runId });
+      if (!run) return false;
+      dispatch.result = this.waitForQueuedRun(agentId, run);
+      void dispatch.result.catch(() => undefined);
+      return true;
+    });
+    return dispatch.result ?? null;
+  }
+
+  private async waitForQueuedRun(
+    agentId: string,
+    run: Promise<Omit<AgentRunResult, "sessionId">>,
+  ): Promise<ScheduleExecutionResult> {
+    const wait = new AbortController();
+    const permission = this.agentManager
+      .waitForAgentEvent(agentId, { waitForActive: true, signal: wait.signal })
+      .then((event) => {
+        if (event.permission)
+          throw new Error(`Scheduled agent ${agentId} is waiting for permission`);
+        return event;
+      });
+    const [result] = await Promise.all([run, permission]).finally(() => wait.abort());
+    if (result.canceled) throw new Error(`Scheduled agent ${agentId} was canceled`);
+    return {
+      agentId,
+      output: result.finalText.trim() || null,
+    };
+  }
+
+  private async loadScheduleAgent(agentId: string) {
+    const record = await this.agentStorage.get(agentId);
+    if (!record) throw new ScheduleTargetGoneError(`Agent ${agentId} no longer exists`);
+    if (record.archivedAt) throw new ScheduleTargetGoneError(`Agent ${agentId} is archived`);
+    return ensureAgentLoaded(agentId, {
+      agentManager: this.agentManager,
+      agentStorage: this.agentStorage,
+      logger: this.logger,
+    });
+  }
+
   private async recordRunWorkspace(params: {
     scheduleId: string;
     runId: string;
@@ -931,19 +1038,7 @@ export class ScheduleService {
   ): Promise<ScheduleExecutionResult> {
     if (schedule.target.type === "agent") {
       const wrappedPrompt = formatSystemNotificationPrompt(buildScheduleFireBody(schedule, runId));
-      const record = await this.agentStorage.get(schedule.target.agentId);
-      if (!record) {
-        throw new ScheduleTargetGoneError(`Agent ${schedule.target.agentId} no longer exists`);
-      }
-      if (record.archivedAt) {
-        throw new ScheduleTargetGoneError(`Agent ${schedule.target.agentId} is archived`);
-      }
-
-      const agent = await ensureAgentLoaded(schedule.target.agentId, {
-        agentManager: this.agentManager,
-        agentStorage: this.agentStorage,
-        logger: this.logger,
-      });
+      const agent = await this.loadScheduleAgent(schedule.target.agentId);
       if (this.agentManager.hasInFlightRun(agent.id)) {
         throw new Error(`Agent ${agent.id} already has an active run`);
       }
