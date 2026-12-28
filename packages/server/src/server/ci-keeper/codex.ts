@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-const id = z.string().regex(/^[a-zA-Z0-9_-]{1,96}$/);
+export const id = z.string().regex(/^[a-zA-Z0-9_-]{1,96}$/);
 export const text = z.string().trim().min(1).max(8192);
 const number = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const sha = z.string().regex(/^[0-9a-f]{40}$/);

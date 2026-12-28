@@ -10,6 +10,7 @@ import {
 } from "@getpaseo/protocol/messages";
 import {
   ciTools,
+  id,
   live,
   receipt,
   text,
@@ -19,7 +20,6 @@ import {
 } from "./codex.js";
 
 const agentId = "ci-keeper";
-const id = z.string().regex(/^[a-zA-Z0-9_-]{1,96}$/);
 const attempt = z.strictObject({
   id,
   kind: z.enum(["start", "send"]),
