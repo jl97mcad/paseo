@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -85,7 +85,7 @@ function fakePi(input?: {
 
 function binding(
   assignments: Record<string, { item: string; seat: string }>,
-  active: { value: string | null },
+  active: ProtectedPiSource["active"],
   role: { value: string | null } = { value: "reader" },
 ): ProtectedPiSource & { role: string | null } {
   return {
@@ -96,7 +96,7 @@ function binding(
     set role(value: string | null) {
       role.value = value;
     },
-    active: () => active.value,
+    active,
     assignment: (turn) => {
       const found = assignments[turn];
       if (!found) throw new Error("register away");
@@ -139,30 +139,6 @@ async function expectToolResponse(
   return response;
 }
 
-// Stands in for the trusted host journal that publishes the current native turn.
-function followNative(
-  transport: ProtectedPiTransport,
-  active: { value: string | null },
-  auto: { value: boolean },
-  native: string[],
-): ProtectedPiTransport {
-  return {
-    health: () => transport.health(),
-    status: (key) => transport.status(key),
-    start: (key, params) => transport.start(key, params),
-    async turn(key, params, onTool) {
-      return transport.turn(key, params, async (raw) => {
-        const turnId = (raw as { turnId?: unknown } | null)?.turnId;
-        if (typeof turnId === "string") {
-          native.push(turnId);
-          if (auto.value) active.value = turnId;
-        }
-        return onTool(raw);
-      });
-    },
-  };
-}
-
 async function setup(options?: {
   model?: { provider: string; id: string } | null;
   thinking?: "low" | "high";
@@ -176,7 +152,8 @@ async function setup(options?: {
   const active = { value: null as string | null };
   const auto = { value: true };
   const role = { value: "reader" as string | null };
-  const nativeTurns: string[] = [];
+  let delivery: string | undefined;
+  const nativeAssignment = { value: undefined as { item: string; seat: string } | undefined };
   const assignments = options?.assignments ?? {
     "turn-1": { item: FIRST, seat: "reader" },
     "turn-2": { item: FIRST, seat: "reader" },
@@ -185,14 +162,43 @@ async function setup(options?: {
     "turn-5": { item: FIRST, seat: "reader" },
     "turn-6": { item: FIRST, seat: "reader" },
   };
-  const source = binding(assignments, active, role);
+  function nativeTurn() {
+    if (!delivery) return null;
+    const stored = JSON.parse(readFileSync(join(cwd, "protected-pi-provider.json"), "utf8")) as {
+      records: Array<{ id: string; state: string; nativeTurnId?: string }>;
+    };
+    return (
+      stored.records.find((row) => row.id === delivery && row.state === "running")?.nativeTurnId ??
+      null
+    );
+  }
+
+  const source = binding(assignments, () => (auto.value ? nativeTurn() : active.value), role);
+  const deliveryAssignment = source.assignment;
+  source.assignment = (turn) => {
+    if (delivery && turn === nativeTurn()) {
+      return nativeAssignment.value ?? deliveryAssignment(delivery);
+    }
+    return deliveryAssignment(turn);
+  };
   const reads = options?.reads ?? READS;
   const calls: ProtectedPiToolCall[] = [];
-  const work = protectedPiWork(followNative(transport, active, auto, nativeTurns), {
-    source,
-    reads,
-    directory: cwd,
-  });
+  const work = protectedPiWork(
+    {
+      health: () => transport.health(),
+      status: (key) => transport.status(key),
+      start: (key, params) => transport.start(key, params),
+      async turn(key, params, onTool) {
+        delivery = key;
+        try {
+          return await transport.turn(key, params, onTool);
+        } finally {
+          delivery = undefined;
+        }
+      },
+    },
+    { source, reads, directory: cwd },
+  );
   const callTool = async (call: ProtectedPiToolCall) => {
     calls.push(call);
     return "read evidence";
@@ -204,7 +210,8 @@ async function setup(options?: {
     active,
     auto,
     role,
-    nativeTurns,
+    nativeAssignment,
+    nativeTurn,
     assignments,
     source,
     reads,
@@ -339,7 +346,11 @@ test("uses Paseo's Pi selection for direct deepseek/deepseek-flash at low thinki
     },
   };
   await expect(
-    protectedPiWork(profileStub, { source: binding({}, { value: null }), reads: READS }).health(),
+    protectedPiWork(profileStub, {
+      source: binding({}, () => null),
+      reads: READS,
+      directory: cwd,
+    }).health(),
   ).rejects.toThrow();
 });
 
@@ -355,8 +366,19 @@ test("rejects alternate loaded models and thinking levels on start", async () =>
 });
 
 test("a protected Pi turn exposes one assigned read tool and enforces its host binding", async () => {
-  const { pi, transport, active, auto, source, assignments, calls, callTool, work, nativeTurns } =
-    await setup();
+  const {
+    pi,
+    transport,
+    active,
+    auto,
+    source,
+    assignments,
+    calls,
+    callTool,
+    work,
+    nativeTurn,
+    nativeAssignment,
+  } = await setup();
   const started = await work.start("attempt");
   expect(started).toEqual({ id: "attempt", holder: THREAD, state: "done" });
   const launch = pi.recordedLaunches[0];
@@ -454,6 +476,7 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
     ),
   ).toEqual({ tool: "company", callId: "call-1", arguments: { read: "status" } });
 
+  let firstNativeTurn: string | null = null;
   const first = await driveTurn(work, pi, {
     id: "turn-1",
     prompt: "first task",
@@ -468,6 +491,7 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
       expect(await expectToolResponse(session, responses)).toEqual({
         value: "read evidence",
       });
+      firstNativeTurn = nativeTurn();
     },
   });
   expect(first).toEqual({
@@ -476,12 +500,12 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
     state: "done",
     answer: "first answer",
   });
-  expect(nativeTurns[0]).toBeDefined();
-  expect(nativeTurns[0]).not.toBe("turn-1");
+  expect(firstNativeTurn).toMatch(/^[a-zA-Z0-9_-]+$/);
+  expect(firstNativeTurn).not.toBe("turn-1");
   expect(calls).toEqual([
     {
       threadId: THREAD,
-      turnId: nativeTurns[0],
+      turnId: firstNativeTurn,
       callId: "call-1",
       tool: "company",
       arguments: { read: "status" },
@@ -512,10 +536,10 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
       id: "turn-3",
       call: { callId: "foreign-item", arguments: { read: "status" } },
       prepare: () => {
-        assignments["turn-3"] = { item: FIRST, seat: "other" };
+        nativeAssignment.value = { item: SECOND, seat: "reader" };
       },
       restore: () => {
-        assignments["turn-3"] = { item: FIRST, seat: "reader" };
+        nativeAssignment.value = undefined;
       },
     },
     {
@@ -540,13 +564,36 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
         rejection.prepare?.();
         const responses = session.extensionUiResponses.length;
         emitToolRequest(session, `permission-${rejection.id}`, rejection.call);
-        expect(await expectToolResponse(session, responses)).toEqual({ cancelled: true });
+        expect.soft(await expectToolResponse(session, responses)).toEqual({ cancelled: true });
         rejection.restore?.();
       },
     });
     expect(result.state).toBe("done");
-    expect(calls).toHaveLength(beforeCalls);
+    expect.soft(calls).toHaveLength(beforeCalls);
   }
+
+  assignments["changed-during-read"] = { item: FIRST, seat: "reader" };
+  const beforeChange = calls.length;
+  await driveTurn(work, pi, {
+    id: "changed-during-read",
+    prompt: "read from assigned item",
+    answer: "read completed",
+    async callTool(call) {
+      expect(call.turnId).toBe(nativeTurn());
+      nativeAssignment.value = { item: SECOND, seat: "reader" };
+      return callTool(call);
+    },
+    async onPrompt(session) {
+      const responses = session.extensionUiResponses.length;
+      emitToolRequest(session, "permission-changed-assignment", {
+        callId: "changed-assignment",
+        arguments: { read: "status" },
+      });
+      expect.soft(await expectToolResponse(session, responses)).toEqual({ cancelled: true });
+      nativeAssignment.value = undefined;
+    },
+  });
+  expect(calls).toHaveLength(beforeChange + 1);
 
   // The launch role is pinned: switching role and assignment together after
   // start or during a turn is refused by the original schema's role.
@@ -668,15 +715,11 @@ test("binds each delivery ID to one kind, prompt and item", async () => {
 });
 
 test("rejects mismatched receipts, missing answers and concurrent duplicate sends", async () => {
-  const source = binding(
-    {
-      wanted: { item: FIRST, seat: "reader" },
-      "status-id": { item: FIRST, seat: "reader" },
-    },
-    { value: null },
-  );
+  const assignments = { wanted: { item: FIRST, seat: "reader" } };
+  const source = binding(assignments, () => null);
   let turnReceipt: unknown = {};
   let statusReceipt: unknown = undefined;
+  let onStatus = () => {};
   let holder: string | null = null;
   const stub: ProtectedPiTransport = {
     async health() {
@@ -691,6 +734,7 @@ test("rejects mismatched receipts, missing answers and concurrent duplicate send
       };
     },
     async status() {
+      onStatus();
       return statusReceipt;
     },
     async start(key) {
@@ -701,20 +745,30 @@ test("rejects mismatched receipts, missing answers and concurrent duplicate send
       return turnReceipt;
     },
   };
-  const stubWork = protectedPiWork(stub, { source, reads: READS });
+  const stubWork = protectedPiWork(stub, {
+    source,
+    reads: READS,
+    directory: tempDirectory("protected-pi-work-"),
+  });
   await stubWork.start("attempt");
   turnReceipt = { id: "other", holder: THREAD, state: "done", answer: "wrong" };
   await expect(stubWork.send(THREAD, "wanted", "wanted prompt", async () => "x")).rejects.toThrow(
     "Protected Pi receipt refused",
   );
-  statusReceipt = { id: "status-id", holder: THREAD, state: "done" };
-  await expect(stubWork.status("status-id")).rejects.toThrow("Protected Pi receipt refused");
-  statusReceipt = { id: "status-id", holder: THREAD, state: "running" };
-  await expect(stubWork.status("status-id")).resolves.toEqual({
-    id: "status-id",
+  statusReceipt = { id: "wanted", holder: THREAD, state: "done" };
+  await expect(stubWork.status("wanted")).rejects.toThrow("Protected Pi receipt refused");
+  statusReceipt = { id: "wanted", holder: THREAD, state: "running" };
+  await expect(stubWork.status("wanted")).resolves.toEqual({
+    id: "wanted",
     holder: THREAD,
     state: "running",
   });
+
+  statusReceipt = { id: "wanted", holder: THREAD, state: "done", answer: "read evidence" };
+  onStatus = () => {
+    assignments.wanted.item = SECOND;
+  };
+  await expect(stubWork.status("wanted")).rejects.toThrow("Protected assignment changed");
 
   // Concurrent identical sends must not overwrite the first running claim.
   const concurrent = await setup();
@@ -817,8 +871,8 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
   const promptsAfterDrop = pi.latestSession().prompts.length;
   expect(promptsAfterDrop).toBe(3);
 
-  // A fresh transport over the same durable provider mapping and disposable
-  // process recovers the completed receipt and does not replay the turn.
+  const session = pi.latestSession();
+  await provider.close();
   const freshTransport = createProtectedPiTransport({
     logger,
     cwd,
@@ -826,18 +880,26 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
     runtime: pi,
   });
   cleanups.push(() => freshTransport.close());
-  expect(await freshTransport.status("turn-3")).toMatchObject({
-    id: "turn-3",
-    holder: THREAD,
-    state: "done",
-    answer: "third answer",
+  const emptyWork = protectedPiWork(freshTransport, {
+    source,
+    reads: READS,
+    directory: tempDirectory("protected-pi-empty-work-"),
   });
+  await expect.soft(emptyWork.status("turn-3")).rejects.toThrow("Protected Pi receipt refused");
+
   const freshWork = protectedPiWork(freshTransport, {
     source,
     reads: READS,
     directory: cwd,
   });
-  expect(await freshWork.status("turn-3")).toMatchObject({
+  // Test recovery while the work journal still lacks the dropped reply.
+  assignments["turn-3"] = { item: SECOND, seat: "reader" };
+  await expect.soft(freshWork.status("turn-3")).rejects.toThrow("Protected assignment changed");
+  await expect(freshWork.send(THREAD, "turn-3", "third task", callTool)).rejects.toThrow(
+    "Protected assignment changed",
+  );
+  assignments["turn-3"] = { item: FIRST, seat: "reader" };
+  expect(await freshWork.status("turn-3")).toEqual({
     id: "turn-3",
     holder: THREAD,
     state: "done",
@@ -845,22 +907,16 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
   });
   const replay = await freshWork.send(THREAD, "turn-3", "third task", callTool);
   expect(replay).toMatchObject({ id: "turn-3", state: "done", answer: "third answer" });
-  expect(pi.latestSession().prompts.length).toBe(promptsAfterDrop);
+  expect(session.prompts).toHaveLength(promptsAfterDrop);
   expect(turns.filter((turn) => turn === "turn-3")).toHaveLength(1);
 
-  // The durable attempt binding still refuses a changed item after restart.
   assignments["turn-3"] = { item: SECOND, seat: "reader" };
-  await expect(freshWork.send(THREAD, "turn-3", "third task", callTool)).rejects.toThrow(
-    "Protected assignment changed",
-  );
-  assignments["turn-3"] = { item: FIRST, seat: "reader" };
+  await expect.soft(freshWork.status("turn-3")).rejects.toThrow("Protected assignment changed");
+});
 
-  expect(await work.status("turn-3")).toMatchObject({
-    id: "turn-3",
-    state: "done",
-    answer: "third answer",
-  });
-
+test("reports an aborted or interrupted turn without an answer", async () => {
+  const { work, pi, callTool } = await setup();
+  await work.start("attempt");
   // An aborted terminal response is failure, never success on partial text.
   const aborted = await driveTurn(work, pi, {
     id: "turn-4",
@@ -881,7 +937,7 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
   const session = pi.latestSession();
   session.holdNextPrompt();
   const ambiguous = work.send(THREAD, "turn-5", "fifth task", callTool).catch((error) => error);
-  await waitFor("held prompt", () => session.prompts.length === promptsAfterDrop + 2);
+  await waitFor("held prompt", () => session.prompts.length === 2);
   expect(await work.status("turn-5")).toEqual({
     id: "turn-5",
     holder: THREAD,
@@ -894,12 +950,19 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
     holder: THREAD,
     state: "failed",
   });
-  expect(await freshWork.status("turn-5")).toEqual({
-    id: "turn-5",
-    holder: THREAD,
-    state: "failed",
-  });
 });
+
+test.each(["conversation.json", "protected-pi-provider.json"])(
+  "refuses dispatch and later status after a failed write to %s",
+  async (file) => {
+    const { cwd, work, pi, callTool } = await setup();
+    await work.start("attempt");
+    mkdirSync(join(cwd, file + ".new"));
+    await expect(work.send(THREAD, "turn-1", "first task", callTool)).rejects.toThrow("EEXIST");
+    await expect(work.status("turn-1")).rejects.toThrow("EEXIST");
+    expect(pi.latestSession().prompts).toHaveLength(0);
+  },
+);
 
 test("isolates a fresh session per assigned item", async () => {
   const assignments = {

@@ -24,7 +24,9 @@ Ordinary daemon agent launch, provider discovery and other chats are not used.
 
 The trusted host supplies `thread`, `role`, `active()` and
 `assignment(turn)`. The launch role is pinned from `start`: changing the source
-role, even together with the assignment, is refused. Before a tool call the
+role, even together with the assignment, is refused. Resolve the delivery ID
+before dispatch and the native turn ID before and after each read. Both must
+resolve to the same register item and seat. Before a tool call the
 adapter requires a trusted role equal to the launch role, a valid host
 assignment whose seat equals the role, an unchanged full item UUID, an active
 native turn matching the callback turn, the assigned tool name, and a read and
@@ -37,7 +39,8 @@ callback, verifies `active()` against that native turn before and after the
 await, deduplicates call IDs within a turn, and rechecks the assignment before
 returning a result. A different turn, untrusted role, changed role, foreign
 item, unknown tool or read, duplicate call or ended session is refused without
-calling the signer. CI tools stay outside this conversation.
+calling the signer when the mismatch is present before the read. A change
+during the read withholds the result. CI tools stay outside this conversation.
 
 One started session is bound to one assigned item and seat. A second distinct
 assignment is refused, and a fresh item needs a fresh session. Within that
@@ -53,8 +56,9 @@ delivery ID is bound to its kind, prompt and item, and a changed payload or
 assignment is refused. The transport persists its provider mapping and
 receipts in a protected state directory before dispatch and after completion,
 and the work adapter persists its attempt journal in the same protected
-directory. A fresh transport or adapter over that directory recovers a
-completed receipt by its original ID instead of replaying it.
+directory. Both writers sync the pending file before rename and the parent
+directory afterward. Recovery requires the original journal claim and its
+current assignment before it can return a receipt by delivery ID.
 
 The transport records `running` before dispatch and `done` or `failed` after
 it. A `done` receipt must carry an answer; a failed, mismatched, missing-ID or
@@ -79,9 +83,9 @@ primitives:
 - Real host `source.role`, `source.active()` and `source.assignment(turn)` read
   from the protected conversation journal and register.
 - Durable receipt, native-session mapping and protected state directory
-  protection across a provider process restart before acknowledgement; the
-  stand-in recovers the mapping and journal in a fresh adapter, not the real
-  provider process or host storage.
+  protection across a real provider process restart before acknowledgement
+  and host power loss. The stand-in exercises the sync calls and recovery
+  from readable files in a fresh adapter.
 - Device pairing, revocation and TLS termination owned by the enclosing
   protected endpoint.
 

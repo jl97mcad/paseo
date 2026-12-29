@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Logger } from "pino";
@@ -448,6 +448,25 @@ function replayProtectedTurn(
   return receiptFromRecord(existing);
 }
 
+async function syncPath(path: string): Promise<void> {
+  const handle = await open(path, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function saveProtectedState(path: string, snapshot: string): Promise<void> {
+  const directory = dirname(path);
+  await mkdir(directory, { recursive: true });
+  const pending = path + ".new";
+  await writeFile(pending, snapshot, { mode: 0o600, flag: "wx" });
+  await syncPath(pending);
+  await rename(pending, path);
+  await syncPath(directory);
+}
+
 export function createProtectedPiTransport(
   options: ProtectedPiTransportOptions,
 ): ProtectedPiTransport & { close(): Promise<void> } {
@@ -462,7 +481,9 @@ export function createProtectedPiTransport(
   const records = new Map<string, StoredPiRecord>();
   let loaded = false;
   let loading: Promise<void> | undefined;
+  let persistQueue: Promise<void> = Promise.resolve();
   const load = async () => {
+    await persistQueue;
     if (loaded) return;
     loading ??= (async () => {
       try {
@@ -479,17 +500,9 @@ export function createProtectedPiTransport(
     })();
     await loading;
   };
-  let persistQueue: Promise<void> = Promise.resolve();
   const persist = async () => {
     const snapshot = JSON.stringify({ records: [...records.values()] });
-    const previous = persistQueue;
-    persistQueue = (async () => {
-      await previous;
-      await mkdir(stateDirectory, { recursive: true });
-      const pending = statePath + ".new";
-      await writeFile(pending, snapshot, { mode: 0o600 });
-      await rename(pending, statePath);
-    })();
+    persistQueue = persistQueue.then(() => saveProtectedState(statePath, snapshot));
     await persistQueue;
   };
   const refresh = async (key: string) => {
@@ -574,6 +587,7 @@ export function createProtectedPiTransport(
         record.nativeTurnId = nativeTurnId;
         await persist();
       }
+      await persistQueue;
       if (active !== current) throw new Error();
       const answer = await current.onTool({
         threadId: current.threadId,
@@ -773,7 +787,7 @@ export type ProtectedPiReads = Readonly<Record<string, Readonly<Record<string, P
 export interface ProtectedPiWorkOptions {
   source: ProtectedPiSource;
   reads: ProtectedPiReads;
-  directory?: string;
+  directory: string;
   selection?: ProtectedPiSelection;
 }
 
@@ -871,7 +885,7 @@ export interface ProtectedPiWork {
     prompt: string,
     callTool: (call: ProtectedPiToolCall) => Promise<string>,
   ): Promise<ProtectedPiReceipt>;
-  status(id: string): Promise<ProtectedPiReceipt | undefined>;
+  status(id: string): Promise<ProtectedPiReceipt>;
 }
 
 function validProtectedPiRowShape(index: number, row: AttemptRecord, count: number): boolean {
@@ -929,13 +943,15 @@ export function protectedPiWork(
   const route = protectedPiRoute(options.selection);
   const { source, reads } = options;
   const boundThread = id.parse(source.thread);
-  const journalPath = options.directory ? join(options.directory, "conversation.json") : undefined;
+  const journalPath = join(options.directory, "conversation.json");
   let attempts: AttemptRecord[] = [];
   let launchRole: string | undefined;
   let journalLoaded = false;
   let journalLoading: Promise<void> | undefined;
+  let persistQueue: Promise<void> = Promise.resolve();
   const loadJournal = async () => {
-    if (journalLoaded || !journalPath) return;
+    await persistQueue;
+    if (journalLoaded) return;
     journalLoading ??= (async () => {
       try {
         const loaded = workJournal.parse(JSON.parse(await readFile(journalPath, "utf8")));
@@ -948,18 +964,9 @@ export function protectedPiWork(
     })();
     await journalLoading;
   };
-  let persistQueue: Promise<void> = Promise.resolve();
   const saveJournal = async () => {
-    if (!journalPath) return;
     const snapshot = JSON.stringify({ attempts });
-    const previous = persistQueue;
-    persistQueue = (async () => {
-      await previous;
-      await mkdir(dirname(journalPath), { recursive: true });
-      const pending = journalPath + ".new";
-      await writeFile(pending, snapshot, { mode: 0o600 });
-      await rename(pending, journalPath);
-    })();
+    persistQueue = persistQueue.then(() => saveProtectedState(journalPath, snapshot));
     await persistQueue;
   };
 
@@ -991,6 +998,18 @@ export function protectedPiWork(
     return { role, item: assignmentResult.data.item, seat: assignmentResult.data.seat };
   };
 
+  const requireAttemptBinding = (attempt: AttemptRecord, turn = attempt.id): void => {
+    if (!attempt.role) throw new Error("Protected role changed");
+    if (attempt.kind === "start") {
+      if (trustedRole(source, reads) !== attempt.role) throw new Error("Protected role changed");
+      return;
+    }
+    const current = bindTurn(turn, attempt.role);
+    if (current.item !== attempt.item || current.seat !== attempt.seat) {
+      throw new Error("Protected assignment changed");
+    }
+  };
+
   const reconcile = async (
     raw: unknown,
     expectedId: string,
@@ -1018,25 +1037,21 @@ export function protectedPiWork(
     return result;
   };
 
-  const statusOf = async (key: string): Promise<ProtectedPiReceipt | undefined> => {
+  const statusOf = async (key: string): Promise<ProtectedPiReceipt> => {
     const delivery = id.parse(key);
     const attempt = attempts.find((row) => row.id === delivery);
-    if (!attempt) {
-      const raw = await transport.status(delivery);
-      if (raw === undefined || raw === null) return undefined;
-      return await reconcile(raw, delivery, boundThread, "send");
-    }
-    if (!attempt.role || trustedRole(source, reads) !== attempt.role) {
-      throw new Error("Protected role changed");
-    }
-    if (attempt.result && attempt.result.state !== "running") {
-      return await reconcile(attempt.result, attempt.id, boundThread, attempt.kind);
-    }
-    const raw = await transport.status(delivery);
-    if (raw === undefined || raw === null) throw new Error("Protected Pi receipt refused");
+    if (!attempt) throw new Error("Protected Pi receipt refused");
+    requireAttemptBinding(attempt);
+    const cached =
+      attempt.result && attempt.result.state !== "running" ? attempt.result : undefined;
+    const raw = cached ?? (await transport.status(delivery));
     const result = await reconcile(raw, delivery, boundThread, attempt.kind);
-    attempt.result = result;
-    await saveJournal();
+    requireAttemptBinding(attempt);
+    if (!cached) {
+      attempt.result = result;
+      await saveJournal();
+      requireAttemptBinding(attempt);
+    }
     return result;
   };
 
@@ -1054,7 +1069,7 @@ export function protectedPiWork(
         if (existing.kind !== "start" || existing.role !== role) {
           throw new Error("Protected Pi receipt refused");
         }
-        return (await statusOf(parsedKey))!;
+        return statusOf(parsedKey);
       }
       if (launchRole !== undefined || attempts.length > 0) {
         throw new Error("Protected Pi already started");
@@ -1112,18 +1127,13 @@ export function protectedPiWork(
         if (dispatching && (!existing.result || existing.result.state === "running")) {
           throw new Error("Protected Pi busy");
         }
-        const current = bindTurn(delivery, role);
-        if (current.item !== existing.item || current.seat !== existing.seat) {
-          throw new Error("Protected assignment changed");
-        }
-        return (await statusOf(delivery))!;
+        return statusOf(delivery);
       }
       if (dispatching) throw new Error("Protected Pi busy");
       if (attempts.some((row) => !row.result || row.result.state === "running")) {
         throw new Error("Protected Pi attempt unresolved");
       }
       dispatching = true;
-      let attempt: AttemptRecord | undefined;
       try {
         const bound = bindTurn(delivery, role);
         const firstSend = attempts.find((row) => row.kind === "send");
@@ -1137,7 +1147,7 @@ export function protectedPiWork(
         }
         const before = await live(thread);
         if (before.busy) throw new Error("Protected Pi busy");
-        attempt = {
+        const attempt: AttemptRecord = {
           id: delivery,
           kind: "send",
           prompt: promptText,
@@ -1163,17 +1173,7 @@ export function protectedPiWork(
             ) {
               throw new Error("Protected tool refused");
             }
-            if (trustedRole(source, reads) !== role) {
-              throw new Error("Protected role changed");
-            }
-            const current = bindTurn(delivery, role);
-            if (
-              current.role !== attempt!.role ||
-              current.item !== attempt!.item ||
-              current.seat !== attempt!.seat
-            ) {
-              throw new Error("Protected assignment changed");
-            }
+            requireAttemptBinding(attempt, call.turnId);
             const args = validateRead(role, reads, call.arguments);
             used.add(call.callId);
             const answer = await callTool({
@@ -1190,17 +1190,7 @@ export function protectedPiWork(
             ) {
               throw new Error("Protected tool refused");
             }
-            if (trustedRole(source, reads) !== role) {
-              throw new Error("Protected role changed");
-            }
-            const after = bindTurn(delivery, role);
-            if (
-              after.role !== current.role ||
-              after.item !== current.item ||
-              after.seat !== current.seat
-            ) {
-              throw new Error("Protected assignment changed");
-            }
+            requireAttemptBinding(attempt, call.turnId);
             return answer;
           },
         );
