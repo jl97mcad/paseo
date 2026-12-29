@@ -31,6 +31,9 @@ const READS: ProtectedPiReads = {
     status: {},
     item: { numbered: true },
   },
+  other: {
+    host: {},
+  },
 };
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -83,10 +86,16 @@ function fakePi(input?: {
 function binding(
   assignments: Record<string, { item: string; seat: string }>,
   active: { value: string | null },
-): ProtectedPiSource {
+  role: { value: string | null } = { value: "reader" },
+): ProtectedPiSource & { role: string | null } {
   return {
     thread: THREAD,
-    role: "reader",
+    get role() {
+      return role.value;
+    },
+    set role(value: string | null) {
+      role.value = value;
+    },
     active: () => active.value,
     assignment: (turn) => {
       const found = assignments[turn];
@@ -130,31 +139,79 @@ async function expectToolResponse(
   return response;
 }
 
+// Stands in for the trusted host journal that publishes the current native turn.
+function followNative(
+  transport: ProtectedPiTransport,
+  active: { value: string | null },
+  auto: { value: boolean },
+  native: string[],
+): ProtectedPiTransport {
+  return {
+    health: () => transport.health(),
+    status: (key) => transport.status(key),
+    start: (key, params) => transport.start(key, params),
+    async turn(key, params, onTool) {
+      return transport.turn(key, params, async (raw) => {
+        const turnId = (raw as { turnId?: unknown } | null)?.turnId;
+        if (typeof turnId === "string") {
+          native.push(turnId);
+          if (auto.value) active.value = turnId;
+        }
+        return onTool(raw);
+      });
+    },
+  };
+}
+
 async function setup(options?: {
   model?: { provider: string; id: string } | null;
   thinking?: "low" | "high";
   assignments?: Record<string, { item: string; seat: string }>;
+  reads?: ProtectedPiReads;
 }) {
   const cwd = tempDirectory("protected-pi-cwd-");
   const pi = fakePi(options);
   const transport = createProtectedPiTransport({ logger, cwd, runtime: pi });
   cleanups.push(() => transport.close());
   const active = { value: null as string | null };
+  const auto = { value: true };
+  const role = { value: "reader" as string | null };
+  const nativeTurns: string[] = [];
   const assignments = options?.assignments ?? {
     "turn-1": { item: FIRST, seat: "reader" },
-    "turn-2": { item: SECOND, seat: "reader" },
+    "turn-2": { item: FIRST, seat: "reader" },
     "turn-3": { item: FIRST, seat: "reader" },
-    "turn-4": { item: SECOND, seat: "reader" },
+    "turn-4": { item: FIRST, seat: "reader" },
     "turn-5": { item: FIRST, seat: "reader" },
+    "turn-6": { item: FIRST, seat: "reader" },
   };
-  const source = binding(assignments, active);
+  const source = binding(assignments, active, role);
+  const reads = options?.reads ?? READS;
   const calls: ProtectedPiToolCall[] = [];
-  const work = protectedPiWork(transport, { source, reads: READS });
+  const work = protectedPiWork(followNative(transport, active, auto, nativeTurns), {
+    source,
+    reads,
+    directory: cwd,
+  });
   const callTool = async (call: ProtectedPiToolCall) => {
     calls.push(call);
     return "read evidence";
   };
-  return { cwd, pi, transport, active, assignments, source, calls, callTool, work };
+  return {
+    cwd,
+    pi,
+    transport,
+    active,
+    auto,
+    role,
+    nativeTurns,
+    assignments,
+    source,
+    reads,
+    calls,
+    callTool,
+    work,
+  };
 }
 
 async function driveTurn(
@@ -165,6 +222,7 @@ async function driveTurn(
     prompt: string;
     answer: string;
     callTool: (call: ProtectedPiToolCall) => Promise<string>;
+    aborted?: boolean;
     onPrompt?: (session: FakePiSession) => Promise<void>;
   },
 ) {
@@ -181,6 +239,7 @@ async function driveTurn(
   session.finishTurn({
     role: "assistant",
     content: [{ type: "text", text: input.answer }],
+    ...(input.aborted ? { stopReason: "aborted" } : {}),
   });
   return await pending;
 }
@@ -296,7 +355,8 @@ test("rejects alternate loaded models and thinking levels on start", async () =>
 });
 
 test("a protected Pi turn exposes one assigned read tool and enforces its host binding", async () => {
-  const { pi, transport, active, assignments, source, calls, callTool, work } = await setup();
+  const { pi, transport, active, auto, source, assignments, calls, callTool, work, nativeTurns } =
+    await setup();
   const started = await work.start("attempt");
   expect(started).toEqual({ id: "attempt", holder: THREAD, state: "done" });
   const launch = pi.recordedLaunches[0];
@@ -394,7 +454,6 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
     ),
   ).toEqual({ tool: "company", callId: "call-1", arguments: { read: "status" } });
 
-  active.value = "turn-1";
   const first = await driveTurn(work, pi, {
     id: "turn-1",
     prompt: "first task",
@@ -417,18 +476,20 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
     state: "done",
     answer: "first answer",
   });
+  expect(nativeTurns[0]).toBeDefined();
+  expect(nativeTurns[0]).not.toBe("turn-1");
   expect(calls).toEqual([
     {
       threadId: THREAD,
-      turnId: "turn-1",
+      turnId: nativeTurns[0],
       callId: "call-1",
       tool: "company",
       arguments: { read: "status" },
     },
   ]);
 
-  // A different active turn, foreign item, changed role, unknown operation,
-  // duplicate call and ended session all refuse without calling the signer.
+  // A different active turn, foreign item, unknown operation and unknown read
+  // refuse without calling the signer.
   const rejectionCases: Array<{
     id: string;
     call: { callId: string; tool?: string; arguments: unknown };
@@ -439,10 +500,12 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
       id: "turn-2",
       call: { callId: "wrong-turn", arguments: { read: "item", number: 7 } },
       prepare: () => {
+        auto.value = false;
         active.value = "other-turn";
       },
       restore: () => {
-        active.value = "turn-2";
+        auto.value = true;
+        active.value = null;
       },
     },
     {
@@ -465,7 +528,8 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
     },
   ];
   for (const rejection of rejectionCases) {
-    active.value = rejection.id;
+    auto.value = true;
+    active.value = null;
     const beforeCalls = calls.length;
     const result = await driveTurn(work, pi, {
       id: rejection.id,
@@ -484,17 +548,53 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
     expect(calls).toHaveLength(beforeCalls);
   }
 
+  // The launch role is pinned: switching role and assignment together after
+  // start or during a turn is refused by the original schema's role.
+  auto.value = true;
+  active.value = null;
+  source.role = "other";
+  assignments["turn-6"] = { item: FIRST, seat: "other" };
+  const beforeRolePrompt = pi.latestSession().prompts.length;
+  await expect(work.send(THREAD, "turn-6", "role switched", callTool)).rejects.toThrow(
+    "Protected role changed",
+  );
+  expect(pi.latestSession().prompts.length).toBe(beforeRolePrompt);
+  source.role = "reader";
+  assignments["turn-6"] = { item: FIRST, seat: "reader" };
+
+  const beforeRoleCalls = calls.length;
+  const switched = await driveTurn(work, pi, {
+    id: "turn-6",
+    prompt: "role switches during turn",
+    answer: "role refused answer",
+    callTool,
+    async onPrompt(session) {
+      const responses = session.extensionUiResponses.length;
+      source.role = "other";
+      assignments["turn-6"] = { item: FIRST, seat: "other" };
+      emitToolRequest(session, "permission-role-switch", {
+        callId: "role-switch",
+        arguments: { read: "host" },
+      });
+      expect(await expectToolResponse(session, responses)).toEqual({ cancelled: true });
+      source.role = "reader";
+      assignments["turn-6"] = { item: FIRST, seat: "reader" };
+    },
+  });
+  expect(switched.state).toBe("done");
+  expect(calls).toHaveLength(beforeRoleCalls);
+
   // Untrusted role is refused before dispatch and during a turn.
-  active.value = "turn-6";
-  assignments["turn-6"] = { item: SECOND, seat: "reader" };
+  active.value = null;
   source.role = "untrusted";
-  await expect(work.send(THREAD, "turn-6", "role refused", callTool)).rejects.toThrow(
+  await expect(work.send(THREAD, "turn-7", "role refused", callTool)).rejects.toThrow(
     "Protected role refused",
   );
   source.role = "reader";
+  assignments["turn-7"] = { item: FIRST, seat: "reader" };
   const beforeUntrustedPrompt = pi.latestSession().prompts.length;
   const untrusted = await driveTurn(work, pi, {
-    id: "turn-6",
+    id: "turn-7",
     prompt: "role changes during turn",
     answer: "role refused answer",
     callTool,
@@ -515,6 +615,7 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
   expect(pi.latestSession().prompts.length).toBe(beforeUntrustedPrompt + 1);
 
   // A late tool request after the turn ended is refused.
+  auto.value = false;
   active.value = null;
   const beforeEndedCalls = calls.length;
   const endedResponses = pi.latestSession().extensionUiResponses.length;
@@ -531,8 +632,144 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
   });
 });
 
+test("binds each delivery ID to one kind, prompt and item", async () => {
+  const { pi, active, auto, assignments, source, callTool, work } = await setup();
+  await work.start("attempt");
+  const first = await driveTurn(work, pi, {
+    id: "turn-1",
+    prompt: "wanted",
+    answer: "answer",
+    callTool,
+  });
+  expect(first).toMatchObject({ id: "turn-1", state: "done", answer: "answer" });
+  const prompts = pi.latestSession().prompts.length;
+
+  // A start ID cannot be reused as a send.
+  await expect(work.send(THREAD, "attempt", "other", callTool)).rejects.toThrow(
+    "Protected Pi receipt refused",
+  );
+  // A completed ID cannot take a different prompt or item.
+  await expect(work.send(THREAD, "turn-1", "changed", callTool)).rejects.toThrow(
+    "Protected Pi receipt refused",
+  );
+  assignments["turn-1"] = { item: SECOND, seat: "reader" };
+  await expect(work.send(THREAD, "turn-1", "wanted", callTool)).rejects.toThrow(
+    "Protected assignment changed",
+  );
+  assignments["turn-1"] = { item: FIRST, seat: "reader" };
+
+  // An identical replay returns the original result without another prompt.
+  const replay = await work.send(THREAD, "turn-1", "wanted", callTool);
+  expect(replay).toMatchObject({ id: "turn-1", state: "done", answer: "answer" });
+  expect(pi.latestSession().prompts.length).toBe(prompts);
+  expect(active.value).not.toBe("turn-1");
+  auto.value = false;
+  source.role = "reader";
+});
+
+test("rejects mismatched receipts, missing answers and concurrent duplicate sends", async () => {
+  const source = binding(
+    {
+      wanted: { item: FIRST, seat: "reader" },
+      "status-id": { item: FIRST, seat: "reader" },
+    },
+    { value: null },
+  );
+  let turnReceipt: unknown = {};
+  let statusReceipt: unknown = undefined;
+  let holder: string | null = null;
+  const stub: ProtectedPiTransport = {
+    async health() {
+      return {
+        provider: "pi",
+        profile: "direct",
+        model: "deepseek/deepseek-flash",
+        thinking: "low",
+        capacity: 1,
+        holder,
+        busy: false,
+      };
+    },
+    async status() {
+      return statusReceipt;
+    },
+    async start(key) {
+      holder = THREAD;
+      return { id: key, holder: THREAD, state: "done" };
+    },
+    async turn() {
+      return turnReceipt;
+    },
+  };
+  const stubWork = protectedPiWork(stub, { source, reads: READS });
+  await stubWork.start("attempt");
+  turnReceipt = { id: "other", holder: THREAD, state: "done", answer: "wrong" };
+  await expect(stubWork.send(THREAD, "wanted", "wanted prompt", async () => "x")).rejects.toThrow(
+    "Protected Pi receipt refused",
+  );
+  statusReceipt = { id: "status-id", holder: THREAD, state: "done" };
+  await expect(stubWork.status("status-id")).rejects.toThrow("Protected Pi receipt refused");
+  statusReceipt = { id: "status-id", holder: THREAD, state: "running" };
+  await expect(stubWork.status("status-id")).resolves.toEqual({
+    id: "status-id",
+    holder: THREAD,
+    state: "running",
+  });
+
+  // Concurrent identical sends must not overwrite the first running claim.
+  const concurrent = await setup();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered = false;
+  const gated: ProtectedPiTransport = {
+    health: () => concurrent.transport.health(),
+    status: (key) => concurrent.transport.status(key),
+    start: (key, params) => concurrent.transport.start(key, params),
+    async turn(key, params, onTool) {
+      entered = true;
+      await gate;
+      return concurrent.transport.turn(key, params, onTool);
+    },
+  };
+  const work = protectedPiWork(gated, {
+    source: concurrent.source,
+    reads: READS,
+    directory: concurrent.cwd,
+  });
+  await work.start("attempt");
+  const pending = work
+    .send(THREAD, "turn-1", "same prompt", concurrent.callTool)
+    .catch((error) => error);
+  await waitFor("gated turn", () => entered);
+  await expect(work.send(THREAD, "turn-1", "same prompt", concurrent.callTool)).rejects.toThrow(
+    "Protected Pi busy",
+  );
+  release();
+  const session = concurrent.pi.latestSession();
+  await waitFor("prompt", () => session.prompts.length === 1);
+  session.emit({
+    type: "message_update",
+    message: { role: "assistant", content: [] },
+    assistantMessageEvent: { type: "text_delta", delta: "done once" },
+  });
+  session.finishTurn({
+    role: "assistant",
+    content: [{ type: "text", text: "done once" }],
+  });
+  const result = await pending;
+  expect(result).toMatchObject({ id: "turn-1", state: "done", answer: "done once" });
+  expect(session.prompts).toHaveLength(1);
+  expect(await work.status("turn-1")).toMatchObject({
+    id: "turn-1",
+    state: "done",
+    answer: "done once",
+  });
+});
+
 test("recovers first turn, end, new turn, dropped reply and restart without replay", async () => {
-  const { pi, transport: provider, active, assignments, source, calls, callTool } = await setup();
+  const { cwd, pi, transport: provider, source, assignments, callTool } = await setup();
   let drop = false;
   const turns: string[] = [];
   const transport: ProtectedPiTransport = {
@@ -549,10 +786,9 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
       return result;
     },
   };
-  const work = protectedPiWork(transport, { source, reads: READS });
+  const work = protectedPiWork(transport, { source, reads: READS, directory: cwd });
 
   await work.start("attempt");
-  active.value = "turn-1";
   const first = await driveTurn(work, pi, {
     id: "turn-1",
     prompt: "first task",
@@ -561,7 +797,6 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
   });
   expect(first).toMatchObject({ id: "turn-1", state: "done", answer: "first answer" });
 
-  active.value = "turn-2";
   const second = await driveTurn(work, pi, {
     id: "turn-2",
     prompt: "second task",
@@ -571,7 +806,6 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
   expect(second).toMatchObject({ id: "turn-2", state: "done", answer: "second answer" });
 
   drop = true;
-  active.value = "turn-3";
   await expect(
     driveTurn(work, pi, {
       id: "turn-3",
@@ -583,37 +817,124 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
   const promptsAfterDrop = pi.latestSession().prompts.length;
   expect(promptsAfterDrop).toBe(3);
 
-  const restarted = protectedPiWork(transport, { source, reads: READS });
-  expect(await restarted.status("turn-3")).toMatchObject({
+  // A fresh transport over the same durable provider mapping and disposable
+  // process recovers the completed receipt and does not replay the turn.
+  const freshTransport = createProtectedPiTransport({
+    logger,
+    cwd,
+    stateDirectory: cwd,
+    runtime: pi,
+  });
+  cleanups.push(() => freshTransport.close());
+  expect(await freshTransport.status("turn-3")).toMatchObject({
     id: "turn-3",
     holder: THREAD,
     state: "done",
     answer: "third answer",
   });
-  const replay = await restarted.send(THREAD, "turn-3", "third task", callTool);
+  const freshWork = protectedPiWork(freshTransport, {
+    source,
+    reads: READS,
+    directory: cwd,
+  });
+  expect(await freshWork.status("turn-3")).toMatchObject({
+    id: "turn-3",
+    holder: THREAD,
+    state: "done",
+    answer: "third answer",
+  });
+  const replay = await freshWork.send(THREAD, "turn-3", "third task", callTool);
   expect(replay).toMatchObject({ id: "turn-3", state: "done", answer: "third answer" });
   expect(pi.latestSession().prompts.length).toBe(promptsAfterDrop);
   expect(turns.filter((turn) => turn === "turn-3")).toHaveLength(1);
-  expect(calls).toEqual([]);
 
-  // While a turn is unresolved its receipt is running, not success; a
-  // provider failure records failed with no answer.
-  active.value = "turn-4";
-  assignments["turn-4"] = { item: SECOND, seat: "reader" };
-  const session = pi.latestSession();
-  session.holdNextPrompt();
-  const ambiguous = work.send(THREAD, "turn-4", "fourth task", callTool).catch((error) => error);
-  await waitFor("held prompt", () => session.prompts.length === promptsAfterDrop + 1);
-  expect(await work.status("turn-4")).toEqual({
-    id: "turn-4",
-    holder: THREAD,
-    state: "running",
+  // The durable attempt binding still refuses a changed item after restart.
+  assignments["turn-3"] = { item: SECOND, seat: "reader" };
+  await expect(freshWork.send(THREAD, "turn-3", "third task", callTool)).rejects.toThrow(
+    "Protected assignment changed",
+  );
+  assignments["turn-3"] = { item: FIRST, seat: "reader" };
+
+  expect(await work.status("turn-3")).toMatchObject({
+    id: "turn-3",
+    state: "done",
+    answer: "third answer",
   });
-  await session.failHeldPrompt(new Error("provider lost"));
-  expect(await ambiguous).toBeInstanceOf(Error);
+
+  // An aborted terminal response is failure, never success on partial text.
+  const aborted = await driveTurn(work, pi, {
+    id: "turn-4",
+    prompt: "aborted task",
+    answer: "partial answer",
+    aborted: true,
+    callTool,
+  });
+  expect(aborted).toEqual({ id: "turn-4", holder: THREAD, state: "failed" });
   expect(await work.status("turn-4")).toEqual({
     id: "turn-4",
     holder: THREAD,
     state: "failed",
   });
+
+  // While a turn is unresolved its receipt is running, not success; a
+  // provider failure records failed with no answer.
+  const session = pi.latestSession();
+  session.holdNextPrompt();
+  const ambiguous = work.send(THREAD, "turn-5", "fifth task", callTool).catch((error) => error);
+  await waitFor("held prompt", () => session.prompts.length === promptsAfterDrop + 2);
+  expect(await work.status("turn-5")).toEqual({
+    id: "turn-5",
+    holder: THREAD,
+    state: "running",
+  });
+  await session.failHeldPrompt(new Error("provider lost"));
+  expect(await ambiguous).toBeInstanceOf(Error);
+  expect(await work.status("turn-5")).toEqual({
+    id: "turn-5",
+    holder: THREAD,
+    state: "failed",
+  });
+  expect(await freshWork.status("turn-5")).toEqual({
+    id: "turn-5",
+    holder: THREAD,
+    state: "failed",
+  });
+});
+
+test("isolates a fresh session per assigned item", async () => {
+  const assignments = {
+    "turn-1": { item: FIRST, seat: "reader" },
+    "turn-2": { item: SECOND, seat: "reader" },
+  };
+  const first = await setup({ assignments });
+  await first.work.start("attempt");
+  const one = await driveTurn(first.work, first.pi, {
+    id: "turn-1",
+    prompt: "first item",
+    answer: "first item answer",
+    callTool: first.callTool,
+  });
+  expect(one.state).toBe("done");
+  const prompts = first.pi.latestSession().prompts.length;
+  await expect(first.work.send(THREAD, "turn-2", "second item", first.callTool)).rejects.toThrow(
+    "Protected session assignment refused",
+  );
+  expect(first.pi.latestSession().prompts.length).toBe(prompts);
+
+  // A fresh session for the second item is isolated and serves only that item.
+  const second = await setup({ assignments });
+  await second.work.start("attempt");
+  const two = await driveTurn(second.work, second.pi, {
+    id: "turn-2",
+    prompt: "second item",
+    answer: "second item answer",
+    callTool: second.callTool,
+  });
+  expect(two).toMatchObject({
+    id: "turn-2",
+    holder: THREAD,
+    state: "done",
+    answer: "second item answer",
+  });
+  expect(second.pi.latestSession().prompts).toHaveLength(1);
 });

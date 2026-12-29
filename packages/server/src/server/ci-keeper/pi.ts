@@ -1,6 +1,6 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Logger } from "pino";
 import { z } from "zod";
 import {
@@ -14,6 +14,7 @@ import { PiCliRuntime } from "../agent/providers/pi/cli-runtime.js";
 import {
   buildPiLaunch,
   type PiRuntime,
+  type PiRuntimeSession,
   type PiStartSessionInput,
 } from "../agent/providers/pi/runtime.js";
 
@@ -206,8 +207,44 @@ export type ProtectedPiToolCall = z.infer<typeof toolCall>;
 export interface ProtectedPiTransportOptions {
   logger: Logger;
   cwd: string;
+  stateDirectory?: string;
   runtime?: PiRuntime;
   command?: string;
+}
+
+const storedPiRecord = z.strictObject({
+  id,
+  kind: z.enum(["start", "send"]),
+  holder: id,
+  prompt: text.optional(),
+  request: z.string().max(65536).optional(),
+  nativeTurnId: id.optional(),
+  state: z.enum(["running", "done", "failed"]),
+  answer: text.optional(),
+});
+type StoredPiRecord = z.infer<typeof storedPiRecord>;
+const storedPiState = z.strictObject({ records: z.array(storedPiRecord) });
+
+function assertStoredPiRecord(record: StoredPiRecord): void {
+  if (
+    (record.kind === "start" &&
+      (record.prompt !== undefined || record.state !== "done" || record.answer !== undefined)) ||
+    (record.kind === "send" &&
+      (!record.prompt || (record.state === "done") !== (record.answer !== undefined)))
+  ) {
+    throw new Error("Protected Pi state refused");
+  }
+}
+
+function receiptFromRecord(record: StoredPiRecord): ProtectedPiReceipt {
+  return record.answer === undefined
+    ? { id: record.id, holder: record.holder, state: record.state }
+    : {
+        id: record.id,
+        holder: record.holder,
+        state: record.state,
+        answer: record.answer,
+      };
 }
 
 async function protectedPiExtensionFile(tool: {
@@ -291,7 +328,11 @@ export default function protectedTool(pi) {
   };
 }
 
-function protectedPiRuntime(base: PiRuntime, extensionPath: string): PiRuntime {
+function protectedPiRuntime(
+  base: PiRuntime,
+  extensionPath: string,
+  onRawSession: (session: PiRuntimeSession) => void,
+): PiRuntime {
   return {
     async startSession(input: PiStartSessionInput) {
       if (
@@ -301,7 +342,7 @@ function protectedPiRuntime(base: PiRuntime, extensionPath: string): PiRuntime {
       ) {
         throw new Error("Protected Pi launch refused");
       }
-      return base.startSession({
+      const session = await base.startSession({
         ...input,
         model: DIRECT_MODEL,
         thinkingOptionId: DIRECT_THINKING,
@@ -318,6 +359,8 @@ function protectedPiRuntime(base: PiRuntime, extensionPath: string): PiRuntime {
           "--no-builtin-tools",
         ],
       });
+      onRawSession(session);
+      return session;
     },
   };
 }
@@ -329,6 +372,82 @@ function decodeToolRequest(title: string): z.infer<typeof toolRequestPayload> {
   return toolRequestPayload.parse(raw);
 }
 
+interface ActiveProtectedPiTurn {
+  id: string;
+  threadId: string;
+  onTool: (call: unknown) => Promise<string>;
+  requestIds: Set<string>;
+  nativeTurnId?: string;
+  failed: boolean;
+}
+
+function eventTurnId(event: AgentStreamEvent): string | undefined {
+  return "turnId" in event && typeof event.turnId === "string" ? event.turnId : undefined;
+}
+
+function trackActiveTurn(
+  current: ActiveProtectedPiTurn,
+  event: AgentStreamEvent,
+  turnId: string | undefined,
+): void {
+  if (
+    event.type !== "turn_started" &&
+    event.type !== "turn_canceled" &&
+    event.type !== "turn_failed"
+  ) {
+    return;
+  }
+  if (turnId && current.nativeTurnId && current.nativeTurnId !== turnId) {
+    current.failed = true;
+    return;
+  }
+  if (turnId && !current.nativeTurnId) current.nativeTurnId = turnId;
+  if (event.type !== "turn_started") current.failed = true;
+}
+
+function permissionAllowed(
+  current: ActiveProtectedPiTurn | undefined,
+  event: Extract<AgentStreamEvent, { type: "permission_requested" }>,
+): boolean {
+  if (!current || !event.request.title?.startsWith(TOOL_REQUEST_PREFIX)) return false;
+  if (current.requestIds.has(event.request.id)) return false;
+  if (typeof event.turnId !== "string" || !id.safeParse(event.turnId).success) return false;
+  return current.nativeTurnId === undefined || current.nativeTurnId === event.turnId;
+}
+
+async function protectedPiAborted(
+  rawSession: PiRuntimeSession | undefined,
+  failed: boolean,
+  finalText: string,
+): Promise<boolean> {
+  if (failed || !finalText.trim()) return true;
+  if (!rawSession) return true;
+  const history = await rawSession.getHistory();
+  const last = history.messages.findLast((message) => message.role === "assistant");
+  if (!last || last.errorMessage?.trim()) return true;
+  const stopReason = last.stopReason?.toLowerCase();
+  return stopReason === "aborted" || stopReason === "error";
+}
+
+function replayProtectedTurn(
+  records: Map<string, StoredPiRecord>,
+  key: string,
+  request: z.infer<typeof turnParams>,
+  promptText: string,
+): ProtectedPiReceipt | undefined {
+  const existing = records.get(key);
+  if (!existing) return undefined;
+  if (
+    existing.kind !== "send" ||
+    existing.holder !== request.threadId ||
+    existing.prompt !== promptText
+  ) {
+    throw new Error("Protected Pi receipt refused");
+  }
+  if (existing.state === "running") throw new Error("Protected Pi busy");
+  return receiptFromRecord(existing);
+}
+
 export function createProtectedPiTransport(
   options: ProtectedPiTransportOptions,
 ): ProtectedPiTransport & { close(): Promise<void> } {
@@ -338,18 +457,64 @@ export function createProtectedPiTransport(
       logger: options.logger,
       command: [options.command ?? process.env.PI_COMMAND ?? "pi"],
     });
-  const receipts = new Map<string, ProtectedPiReceipt>();
+  const stateDirectory = options.stateDirectory ?? options.cwd;
+  const statePath = join(stateDirectory, "protected-pi-provider.json");
+  const records = new Map<string, StoredPiRecord>();
+  let loaded = false;
+  let loading: Promise<void> | undefined;
+  const load = async () => {
+    if (loaded) return;
+    loading ??= (async () => {
+      try {
+        const parsed = storedPiState.parse(JSON.parse(await readFile(statePath, "utf8")));
+        for (const record of parsed.records) {
+          assertStoredPiRecord(record);
+          if (records.has(record.id)) throw new Error("Protected Pi state refused");
+          records.set(record.id, record);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      loaded = true;
+    })();
+    await loading;
+  };
+  let persistQueue: Promise<void> = Promise.resolve();
+  const persist = async () => {
+    const snapshot = JSON.stringify({ records: [...records.values()] });
+    const previous = persistQueue;
+    persistQueue = (async () => {
+      await previous;
+      await mkdir(stateDirectory, { recursive: true });
+      const pending = statePath + ".new";
+      await writeFile(pending, snapshot, { mode: 0o600 });
+      await rename(pending, statePath);
+    })();
+    await persistQueue;
+  };
+  const refresh = async (key: string) => {
+    try {
+      const parsed = storedPiState.parse(JSON.parse(await readFile(statePath, "utf8")));
+      for (const record of parsed.records) {
+        assertStoredPiRecord(record);
+        const local = records.get(record.id);
+        if (
+          record.id === key &&
+          (!local || (local.state === "running" && record.state !== "running"))
+        ) {
+          records.set(record.id, record);
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  };
+
   let session: PiRpcAgentSession | undefined;
+  let rawSession: PiRuntimeSession | undefined;
   let extension: { path: string; cleanup: () => Promise<void> } | undefined;
   let unsubscribe: (() => void) | undefined;
-  let active:
-    | {
-        id: string;
-        threadId: string;
-        onTool: (call: unknown) => Promise<string>;
-        requestIds: Set<string>;
-      }
-    | undefined;
+  let active: ActiveProtectedPiTurn | undefined;
   let closed = false;
 
   const requireSession = () => {
@@ -358,15 +523,17 @@ export function createProtectedPiTransport(
   };
 
   const health = async (): Promise<ProtectedPiLive> => {
+    await load();
     if (!session) {
+      const start = [...records.values()].find((record) => record.kind === "start");
       return {
         provider: DIRECT_PROVIDER,
         profile: DIRECT_PROFILE,
         model: DIRECT_MODEL,
         thinking: DIRECT_THINKING,
         capacity: 1,
-        holder: null,
-        busy: false,
+        holder: start?.holder ?? null,
+        busy: [...records.values()].some((record) => record.state === "running"),
       };
     }
     verifyLoadedProtectedPi(await session.getRuntimeInfo());
@@ -389,14 +556,28 @@ export function createProtectedPiTransport(
     current: NonNullable<typeof active>,
     requestId: string,
     title: string,
+    nativeTurnId: string,
   ) => {
     const activeSession = requireSession();
     try {
       const request = decodeToolRequest(title);
-      if (active !== current || !current.requestIds.has(requestId)) throw new Error();
+      if (
+        active !== current ||
+        current.nativeTurnId !== nativeTurnId ||
+        !current.requestIds.has(requestId)
+      ) {
+        throw new Error();
+      }
+      const record = records.get(current.id);
+      if (!record || record.kind !== "send") throw new Error();
+      if (record.nativeTurnId !== nativeTurnId) {
+        record.nativeTurnId = nativeTurnId;
+        await persist();
+      }
+      if (active !== current) throw new Error();
       const answer = await current.onTool({
         threadId: current.threadId,
-        turnId: current.id,
+        turnId: nativeTurnId,
         callId: request.callId,
         tool: request.tool,
         arguments: request.arguments,
@@ -414,53 +595,83 @@ export function createProtectedPiTransport(
   };
 
   const handleEvent = (event: AgentStreamEvent) => {
-    if (event.type !== "permission_requested") return;
-    const title = event.request.title;
     const current = active;
     const activeSession = session;
-    if (!activeSession || !title?.startsWith(TOOL_REQUEST_PREFIX)) return;
-    if (!current || current.requestIds.has(event.request.id)) {
+    const turnId = eventTurnId(event);
+    if (current) trackActiveTurn(current, event, turnId);
+    if (event.type !== "permission_requested" || !activeSession) return;
+    if (!permissionAllowed(current, event)) {
       void activeSession
         .respondToPermission(event.request.id, { behavior: "deny" })
         .catch(() => undefined);
       return;
     }
-    current.requestIds.add(event.request.id);
-    void respondToTool(current, event.request.id, title);
+    current!.nativeTurnId = event.turnId;
+    current!.requestIds.add(event.request.id);
+    void respondToTool(current!, event.request.id, event.request.title!, event.turnId!);
   };
-
   return {
     health,
     async status(key: string) {
       id.parse(key);
-      return receipts.get(key);
+      await load();
+      await refresh(key);
+      const record = records.get(key);
+      return record ? receiptFromRecord(record) : undefined;
     },
     async start(key: string, params: unknown) {
-      if (closed || session) throw new Error("Protected Pi unavailable");
+      if (closed) throw new Error("Protected Pi unavailable");
       id.parse(key);
+      await load();
       const parsed = startParams.parse(params);
+      const fingerprint = JSON.stringify(parsed);
+      const existing = records.get(key);
+      if (existing) {
+        if (existing.kind !== "start" || existing.request !== fingerprint) {
+          throw new Error("Protected Pi receipt refused");
+        }
+        return receiptFromRecord(existing);
+      }
+      if (session || [...records.values()].some((record) => record.kind === "start")) {
+        throw new Error("Protected Pi unavailable");
+      }
       const tool = parsed.dynamicTools[0];
       if (!tool) throw new Error("Protected Pi route refused");
       extension = await protectedPiExtensionFile(tool);
+      let written = false;
       try {
+        let captured: PiRuntimeSession | undefined;
         const client = new PiRpcAgentClient({
           logger: options.logger,
-          runtime: protectedPiRuntime(baseRuntime, extension.path),
+          runtime: protectedPiRuntime(baseRuntime, extension.path, (value) => {
+            captured = value;
+          }),
         });
         const created = (await client.createSession(
           protectedPiSessionConfig(options.cwd),
         )) as PiRpcAgentSession;
         session = created;
+        rawSession = captured;
         verifyLoadedProtectedPi(await session.getRuntimeInfo());
         const holder = session.id;
         if (!holder || !id.parse(holder)) throw new Error("Protected Pi unavailable");
         unsubscribe = session.subscribe(handleEvent);
-        const result: ProtectedPiReceipt = { id: key, holder, state: "done" };
-        receipts.set(key, result);
-        return result;
+        const record: StoredPiRecord = {
+          id: key,
+          kind: "start",
+          holder,
+          request: fingerprint,
+          state: "done",
+        };
+        records.set(key, record);
+        written = true;
+        await persist();
+        return receiptFromRecord(record);
       } catch (error) {
+        if (written) records.delete(key);
         await session?.close().catch(() => undefined);
         session = undefined;
+        rawSession = undefined;
         unsubscribe?.();
         unsubscribe = undefined;
         await extension.cleanup();
@@ -470,58 +681,64 @@ export function createProtectedPiTransport(
     },
     async turn(key: string, params: unknown, onTool: (call: unknown) => Promise<string>) {
       if (closed) throw new Error("Protected Pi unavailable");
-      const activeSession = requireSession();
       const parsed = id.parse(key);
+      await load();
       const request = turnParams.parse(params);
+      const promptText = request.input[0].text;
+      const replay = replayProtectedTurn(records, parsed, request, promptText);
+      if (replay) return replay;
+      const activeSession = requireSession();
       if (active || request.threadId !== activeSession.id) {
         throw new Error("Protected Pi unavailable");
       }
-      verifyLoadedProtectedPi(await activeSession.getRuntimeInfo());
+      if ([...records.values()].some((record) => record.state === "running")) {
+        throw new Error("Protected Pi busy");
+      }
       const current = {
         id: parsed,
         threadId: request.threadId,
         onTool,
         requestIds: new Set<string>(),
+        nativeTurnId: undefined as string | undefined,
+        failed: false,
       };
       active = current;
-      receipts.set(parsed, {
+      const record: StoredPiRecord = {
         id: parsed,
+        kind: "send",
         holder: request.threadId,
+        prompt: promptText,
         state: "running",
-      });
+      };
+      records.set(parsed, record);
       try {
-        const result = await activeSession.run(request.input[0].text, {
-          clientMessageId: parsed,
-        });
+        await persist();
+        verifyLoadedProtectedPi(await activeSession.getRuntimeInfo());
+        const result = await activeSession.run(promptText, { clientMessageId: parsed });
         if (active !== current) throw new Error("Protected Pi unavailable");
         active = undefined;
         verifyLoadedProtectedPi(await activeSession.getRuntimeInfo());
-        const answer = result.finalText.trim();
-        if (!answer) {
-          const failed: ProtectedPiReceipt = {
-            id: parsed,
-            holder: request.threadId,
-            state: "failed",
-          };
-          receipts.set(parsed, failed);
-          return failed;
+        const aborted = await protectedPiAborted(rawSession, current.failed, result.finalText);
+        if (aborted) {
+          const failed: StoredPiRecord = { ...record, state: "failed" };
+          records.set(parsed, failed);
+          await persist();
+          return receiptFromRecord(failed);
         }
-        const done: ProtectedPiReceipt = {
-          id: parsed,
-          holder: request.threadId,
+        const done: StoredPiRecord = {
+          ...record,
           state: "done",
-          answer: text.parse(answer),
+          answer: text.parse(result.finalText.trim()),
         };
-        receipts.set(parsed, done);
-        return done;
+        records.set(parsed, done);
+        await persist();
+        return receiptFromRecord(done);
       } catch (error) {
         if (active === current) active = undefined;
-        const failed: ProtectedPiReceipt = {
-          id: parsed,
-          holder: request.threadId,
-          state: "failed",
-        };
-        receipts.set(parsed, failed);
+        if (records.get(parsed)?.state === "running") {
+          records.set(parsed, { ...record, state: "failed" });
+          await persist().catch(() => undefined);
+        }
         throw error;
       }
     },
@@ -533,6 +750,7 @@ export function createProtectedPiTransport(
       unsubscribe = undefined;
       await session?.close().catch(() => undefined);
       session = undefined;
+      rawSession = undefined;
       await extension?.cleanup();
       extension = undefined;
     },
@@ -555,6 +773,7 @@ export type ProtectedPiReads = Readonly<Record<string, Readonly<Record<string, P
 export interface ProtectedPiWorkOptions {
   source: ProtectedPiSource;
   reads: ProtectedPiReads;
+  directory?: string;
   selection?: ProtectedPiSelection;
 }
 
@@ -568,6 +787,20 @@ const assignment = z.strictObject({
   item: uuid,
   seat: z.string().min(1),
 });
+
+const attemptRecord = z.strictObject({
+  id,
+  kind: z.enum(["start", "send"]),
+  prompt: text.optional(),
+  item: uuid.optional(),
+  seat: z.string().min(1).optional(),
+  role: z.string().min(1).optional(),
+  nativeTurnId: id.optional(),
+  at: z.iso.datetime(),
+  result: protectedPiReceipt.optional(),
+});
+type AttemptRecord = z.infer<typeof attemptRecord>;
+const workJournal = z.strictObject({ attempts: z.array(attemptRecord) });
 
 function trustedRole(source: ProtectedPiSource, reads: ProtectedPiReads): string {
   const role = source.role;
@@ -641,6 +874,54 @@ export interface ProtectedPiWork {
   status(id: string): Promise<ProtectedPiReceipt | undefined>;
 }
 
+function validProtectedPiRowShape(index: number, row: AttemptRecord, count: number): boolean {
+  if ((index === 0) !== (row.kind === "start")) return false;
+  if ((row.kind === "start") !== (row.prompt === undefined)) return false;
+  if (!row.role) return false;
+  if (row.kind === "start" && (row.item !== undefined || row.seat !== undefined)) return false;
+  return !(row.kind === "send" && (!row.item || !row.seat || index === 0 || index >= count));
+}
+
+function validProtectedPiRowResult(
+  index: number,
+  row: AttemptRecord,
+  count: number,
+  boundThread: string,
+): boolean {
+  if (row.result && row.result.id !== row.id) return false;
+  if (row.result && row.result.holder !== boundThread) return false;
+  return !(index < count - 1 && (!row.result || row.result.state === "running"));
+}
+
+function validProtectedPiSessionBinding(
+  row: AttemptRecord,
+  firstSend: AttemptRecord | undefined,
+): boolean {
+  if (row.kind !== "send" || !firstSend) return true;
+  return firstSend.item === row.item && firstSend.seat === row.seat && firstSend.role === row.role;
+}
+
+function validateProtectedPiHistory(
+  loaded: z.infer<typeof workJournal>,
+  boundThread: string,
+): AttemptRecord[] {
+  const seen = new Set<string>();
+  let firstSend: AttemptRecord | undefined;
+  for (const [index, row] of loaded.attempts.entries()) {
+    if (
+      seen.has(row.id) ||
+      !validProtectedPiRowShape(index, row, loaded.attempts.length) ||
+      !validProtectedPiRowResult(index, row, loaded.attempts.length, boundThread) ||
+      !validProtectedPiSessionBinding(row, firstSend)
+    ) {
+      throw new Error("Invalid protected Pi history");
+    }
+    if (row.kind === "send" && !firstSend) firstSend = row;
+    seen.add(row.id);
+  }
+  return loaded.attempts;
+}
+
 export function protectedPiWork(
   transport: ProtectedPiTransport,
   options: ProtectedPiWorkOptions,
@@ -648,6 +929,41 @@ export function protectedPiWork(
   const route = protectedPiRoute(options.selection);
   const { source, reads } = options;
   const boundThread = id.parse(source.thread);
+  const journalPath = options.directory ? join(options.directory, "conversation.json") : undefined;
+  let attempts: AttemptRecord[] = [];
+  let launchRole: string | undefined;
+  let journalLoaded = false;
+  let journalLoading: Promise<void> | undefined;
+  const loadJournal = async () => {
+    if (journalLoaded || !journalPath) return;
+    journalLoading ??= (async () => {
+      try {
+        const loaded = workJournal.parse(JSON.parse(await readFile(journalPath, "utf8")));
+        attempts = validateProtectedPiHistory(loaded, boundThread);
+        launchRole = attempts.find((row) => row.kind === "start")?.role;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      journalLoaded = true;
+    })();
+    await journalLoading;
+  };
+  let persistQueue: Promise<void> = Promise.resolve();
+  const saveJournal = async () => {
+    if (!journalPath) return;
+    const snapshot = JSON.stringify({ attempts });
+    const previous = persistQueue;
+    persistQueue = (async () => {
+      await previous;
+      await mkdir(dirname(journalPath), { recursive: true });
+      const pending = journalPath + ".new";
+      await writeFile(pending, snapshot, { mode: 0o600 });
+      await rename(pending, journalPath);
+    })();
+    await persistQueue;
+  };
+
+  let dispatching = false;
 
   const live = async (expectedHolder?: string | null): Promise<ProtectedPiLive> => {
     const current = protectedPiLive.parse(await transport.health());
@@ -665,8 +981,9 @@ export function protectedPiWork(
     return current;
   };
 
-  const bindTurn = (turn: string): BoundTurn => {
-    const role = trustedRole(source, reads);
+  const bindTurn = (turn: string, role: string): BoundTurn => {
+    const sourceRole = trustedRole(source, reads);
+    if (sourceRole !== role) throw new Error("Protected role changed");
     const assignmentResult = assignment.safeParse(source.assignment(turn));
     if (!assignmentResult.success || assignmentResult.data.seat !== role) {
       throw new Error("Protected assignment refused");
@@ -676,122 +993,228 @@ export function protectedPiWork(
 
   const reconcile = async (
     raw: unknown,
+    expectedId: string,
     expectedHolder: string,
     kind: "start" | "send",
   ): Promise<ProtectedPiReceipt> => {
     const result = protectedPiReceipt.parse(raw);
+    const hasAnswer = result.answer !== undefined;
     if (
+      result.id !== expectedId ||
       result.holder !== expectedHolder ||
-      (kind === "start" && (result.state !== "done" || result.answer !== undefined)) ||
+      (kind === "start" && (result.state !== "done" || hasAnswer)) ||
       (kind === "send" &&
-        (result.state === "running" || (result.state === "done") !== (result.answer !== undefined)))
+        ((result.state === "running" && hasAnswer) ||
+          (result.state === "done" && !hasAnswer) ||
+          (result.state === "failed" && hasAnswer)))
     ) {
       throw new Error("Protected Pi receipt refused");
     }
-    await live(result.holder);
+    if (kind === "send" && result.state === "running") {
+      // A running delivery is still bound to the live session, not a result.
+    } else {
+      await live(result.holder);
+    }
     return result;
   };
 
   const statusOf = async (key: string): Promise<ProtectedPiReceipt | undefined> => {
     const delivery = id.parse(key);
-    const raw = await transport.status(delivery);
-    if (raw === undefined || raw === null) return undefined;
-    const result = protectedPiReceipt.parse(raw);
-    if (
-      result.id !== delivery ||
-      result.holder !== boundThread ||
-      (result.state === "running" && result.answer !== undefined)
-    ) {
-      throw new Error("Protected Pi receipt refused");
+    const attempt = attempts.find((row) => row.id === delivery);
+    if (!attempt) {
+      const raw = await transport.status(delivery);
+      if (raw === undefined || raw === null) return undefined;
+      return await reconcile(raw, delivery, boundThread, "send");
     }
-    await live(result.holder);
+    if (!attempt.role || trustedRole(source, reads) !== attempt.role) {
+      throw new Error("Protected role changed");
+    }
+    if (attempt.result && attempt.result.state !== "running") {
+      return await reconcile(attempt.result, attempt.id, boundThread, attempt.kind);
+    }
+    const raw = await transport.status(delivery);
+    if (raw === undefined || raw === null) throw new Error("Protected Pi receipt refused");
+    const result = await reconcile(raw, delivery, boundThread, attempt.kind);
+    attempt.result = result;
+    await saveJournal();
     return result;
   };
 
   return {
     async health() {
+      await loadJournal();
       return live();
     },
     async start(key: string) {
-      id.parse(key);
+      await loadJournal();
+      const parsedKey = id.parse(key);
       const role = trustedRole(source, reads);
-      const before = await live(null);
-      if (before.busy) throw new Error("Protected Pi busy");
-      const started = await transport.start(key, {
-        provider: route.provider,
-        profile: route.profile,
-        model: route.model,
-        thinking: route.thinking,
-        approvalPolicy: "never",
-        sandbox: "read-only",
-        dynamicTools: [
-          {
-            name: COMPANY_TOOL,
-            description: "Read the fixed source assigned to this protected turn",
-            inputSchema: toolSchema(role, reads),
-          },
-        ],
-      });
-      return reconcile(started, boundThread, "start");
+      const existing = attempts.find((row) => row.id === parsedKey);
+      if (existing) {
+        if (existing.kind !== "start" || existing.role !== role) {
+          throw new Error("Protected Pi receipt refused");
+        }
+        return (await statusOf(parsedKey))!;
+      }
+      if (launchRole !== undefined || attempts.length > 0) {
+        throw new Error("Protected Pi already started");
+      }
+      if (dispatching) throw new Error("Protected Pi busy");
+      dispatching = true;
+      const attempt: AttemptRecord = {
+        id: parsedKey,
+        kind: "start",
+        role,
+        at: new Date().toISOString(),
+      };
+      try {
+        const before = await live(null);
+        if (before.busy) throw new Error("Protected Pi busy");
+        launchRole = role;
+        attempts.push(attempt);
+        await saveJournal();
+        const started = await transport.start(parsedKey, {
+          provider: route.provider,
+          profile: route.profile,
+          model: route.model,
+          thinking: route.thinking,
+          approvalPolicy: "never",
+          sandbox: "read-only",
+          dynamicTools: [
+            {
+              name: COMPANY_TOOL,
+              description: "Read the fixed source assigned to this protected turn",
+              inputSchema: toolSchema(role, reads),
+            },
+          ],
+        });
+        const result = await reconcile(started, parsedKey, boundThread, "start");
+        attempt.result = result;
+        await saveJournal();
+        return result;
+      } finally {
+        dispatching = false;
+      }
     },
     async send(holder: string, key: string, prompt: string, callTool) {
+      await loadJournal();
       const delivery = id.parse(key);
       const thread = id.parse(holder);
       if (thread !== boundThread) throw new Error("Protected thread refused");
-      text.parse(prompt);
-      const existing = await statusOf(delivery);
+      const promptText = text.parse(prompt);
+      if (!launchRole) throw new Error("Protected Pi launch role missing");
+      const role = launchRole;
+      const existing = attempts.find((row) => row.id === delivery);
       if (existing) {
-        if (existing.holder !== thread) throw new Error("Protected receipt refused");
-        return existing;
+        if (existing.kind !== "send" || existing.prompt !== promptText || existing.role !== role) {
+          throw new Error("Protected Pi receipt refused");
+        }
+        if (dispatching && (!existing.result || existing.result.state === "running")) {
+          throw new Error("Protected Pi busy");
+        }
+        const current = bindTurn(delivery, role);
+        if (current.item !== existing.item || current.seat !== existing.seat) {
+          throw new Error("Protected assignment changed");
+        }
+        return (await statusOf(delivery))!;
       }
-      const initial = bindTurn(delivery);
-      const before = await live(thread);
-      if (before.busy) throw new Error("Protected Pi busy");
-      const used = new Set<string>();
-      const result = await transport.turn(
-        delivery,
-        { threadId: thread, input: [{ type: "text", text: prompt }] },
-        async (raw) => {
-          const call = toolCall.parse(raw);
-          if (
-            call.threadId !== boundThread ||
-            call.turnId !== delivery ||
-            call.tool !== COMPANY_TOOL ||
-            source.active() !== delivery ||
-            used.has(call.callId) ||
-            used.size >= 30
-          ) {
-            throw new Error("Protected tool refused");
-          }
-          const current = bindTurn(delivery);
-          if (current.role !== initial.role || current.item !== initial.item) {
-            throw new Error("Protected assignment changed");
-          }
-          const args = validateRead(current.role, reads, call.arguments);
-          used.add(call.callId);
-          const answer = await callTool({
-            threadId: call.threadId,
-            turnId: call.turnId,
-            callId: call.callId,
-            tool: call.tool,
-            arguments: args,
-          });
-          if (
-            source.active() !== delivery ||
-            typeof answer !== "string" ||
-            Buffer.byteLength(answer) > 262144
-          ) {
-            throw new Error("Protected tool refused");
-          }
-          const after = bindTurn(delivery);
-          if (after.role !== current.role || after.item !== current.item) {
-            throw new Error("Protected assignment changed");
-          }
-          return answer;
-        },
-      );
-      return reconcile(result, thread, "send");
+      if (dispatching) throw new Error("Protected Pi busy");
+      if (attempts.some((row) => !row.result || row.result.state === "running")) {
+        throw new Error("Protected Pi attempt unresolved");
+      }
+      dispatching = true;
+      let attempt: AttemptRecord | undefined;
+      try {
+        const bound = bindTurn(delivery, role);
+        const firstSend = attempts.find((row) => row.kind === "send");
+        if (
+          firstSend &&
+          (firstSend.item !== bound.item ||
+            firstSend.seat !== bound.seat ||
+            firstSend.role !== bound.role)
+        ) {
+          throw new Error("Protected session assignment refused");
+        }
+        const before = await live(thread);
+        if (before.busy) throw new Error("Protected Pi busy");
+        attempt = {
+          id: delivery,
+          kind: "send",
+          prompt: promptText,
+          item: bound.item,
+          seat: bound.seat,
+          role: bound.role,
+          at: new Date().toISOString(),
+        };
+        attempts.push(attempt);
+        await saveJournal();
+        const used = new Set<string>();
+        const result = await transport.turn(
+          delivery,
+          { threadId: thread, input: [{ type: "text", text: promptText }] },
+          async (raw) => {
+            const call = toolCall.parse(raw);
+            if (
+              call.threadId !== boundThread ||
+              call.tool !== COMPANY_TOOL ||
+              source.active() !== call.turnId ||
+              used.has(call.callId) ||
+              used.size >= 30
+            ) {
+              throw new Error("Protected tool refused");
+            }
+            if (trustedRole(source, reads) !== role) {
+              throw new Error("Protected role changed");
+            }
+            const current = bindTurn(delivery, role);
+            if (
+              current.role !== attempt!.role ||
+              current.item !== attempt!.item ||
+              current.seat !== attempt!.seat
+            ) {
+              throw new Error("Protected assignment changed");
+            }
+            const args = validateRead(role, reads, call.arguments);
+            used.add(call.callId);
+            const answer = await callTool({
+              threadId: call.threadId,
+              turnId: call.turnId,
+              callId: call.callId,
+              tool: call.tool,
+              arguments: args,
+            });
+            if (
+              source.active() !== call.turnId ||
+              typeof answer !== "string" ||
+              Buffer.byteLength(answer) > 262144
+            ) {
+              throw new Error("Protected tool refused");
+            }
+            if (trustedRole(source, reads) !== role) {
+              throw new Error("Protected role changed");
+            }
+            const after = bindTurn(delivery, role);
+            if (
+              after.role !== current.role ||
+              after.item !== current.item ||
+              after.seat !== current.seat
+            ) {
+              throw new Error("Protected assignment changed");
+            }
+            return answer;
+          },
+        );
+        const receipt = await reconcile(result, delivery, thread, "send");
+        attempt.result = receipt;
+        await saveJournal();
+        return receipt;
+      } finally {
+        dispatching = false;
+      }
     },
-    status: statusOf,
+    async status(key: string) {
+      await loadJournal();
+      return statusOf(key);
+    },
   };
 }

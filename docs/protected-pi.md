@@ -1,10 +1,10 @@
 # Protected Pi provider
 
-The protected Pi slice binds one fresh Pi turn to one assigned item. It uses
-Paseo's Pi provider selection and the reviewed protected transport seam
-(`health`, `status`, `start`, `turn`). It adds no listener, service, journal,
-installer, account or sign-in. The Codex protected conversation and its
-transport remain separate.
+The protected Pi slice binds one fresh Pi session to one assigned item and one
+turn at a time. It uses Paseo's Pi provider selection and the reviewed protected
+transport seam (`health`, `status`, `start`, `turn`). It adds no listener,
+service, journal service, installer, account or sign-in. The Codex protected
+conversation and its transport remain separate.
 
 ## Route and launch
 
@@ -23,24 +23,46 @@ Ordinary daemon agent launch, provider discovery and other chats are not used.
 ## Host binding and tools
 
 The trusted host supplies `thread`, `role`, `active()` and
-`assignment(turn)`. Before a tool call the adapter requires a trusted role, a
-valid host assignment whose seat equals the role, an unchanged full item UUID,
-an active delivery matching the callback turn, the assigned tool name, and a
-read and number shape allowed for that role. It preserves `threadId`, `turnId`
-and `callId` through the callback, deduplicates call IDs within a turn, and
-rechecks the active turn and assignment before returning a result. A different
-turn, untrusted role, foreign item, unknown tool or read, duplicate call or
-ended session is refused without calling the signer. CI tools stay outside
-this conversation.
+`assignment(turn)`. The launch role is pinned from `start`: changing the source
+role, even together with the assignment, is refused. Before a tool call the
+adapter requires a trusted role equal to the launch role, a valid host
+assignment whose seat equals the role, an unchanged full item UUID, an active
+native turn matching the callback turn, the assigned tool name, and a read and
+number shape allowed for that role.
+
+The transport preserves the native Pi turn ID from the provider callback,
+rather than substituting the delivery ID, and maps it to the active delivery
+and thread. It passes `threadId`, the native `turnId` and `callId` through the
+callback, verifies `active()` against that native turn before and after the
+await, deduplicates call IDs within a turn, and rechecks the assignment before
+returning a result. A different turn, untrusted role, changed role, foreign
+item, unknown tool or read, duplicate call or ended session is refused without
+calling the signer. CI tools stay outside this conversation.
+
+One started session is bound to one assigned item and seat. A second distinct
+assignment is refused, and a fresh item needs a fresh session. Within that
+item, turns are sequential; a new dispatch is refused while an attempt is
+unresolved.
 
 ## Receipts and recovery
 
-Receipts keep the reviewed `{id, holder, state, answer}` shape. The transport
-records `running` before dispatch and `done` or `failed` after it. A caller
-checks `status(id)` before re-sending the same delivery, so a dropped reply
-returns the original receipt instead of another execution. A `running` or
-failed receipt is not success. A restarted adapter against the same disposable
-provider recovers the completed receipt by its original ID.
+Receipts keep the reviewed `{id, holder, state, answer}` shape. Attempt records
+follow the protected journal contract (`{id, kind, prompt, item, seat, role, at,
+result}` in `conversation.json`): the start ID cannot be used as a send, each
+delivery ID is bound to its kind, prompt and item, and a changed payload or
+assignment is refused. The transport persists its provider mapping and
+receipts in a protected state directory before dispatch and after completion,
+and the work adapter persists its attempt journal in the same protected
+directory. A fresh transport or adapter over that directory recovers a
+completed receipt by its original ID instead of replaying it.
+
+The transport records `running` before dispatch and `done` or `failed` after
+it. A `done` receipt must carry an answer; a failed, mismatched, missing-ID or
+answerless receipt is refused. An aborted terminal provider response is failed
+with no answer, never success on partial text. Concurrent identical sends
+cannot overwrite the first running claim. A `running` or failed receipt is not
+success. An identical replay of a completed delivery returns the original
+receipt without another prompt; a changed prompt or item is refused.
 
 ## What still needs live verification
 
@@ -56,8 +78,10 @@ primitives:
   native thread/turn/call IDs and its tool callback channel.
 - Real host `source.role`, `source.active()` and `source.assignment(turn)` read
   from the protected conversation journal and register.
-- Durable receipt and native-session mapping across a provider process restart
-  before acknowledgement; the stand-in restarts the adapter, not the host.
+- Durable receipt, native-session mapping and protected state directory
+  protection across a provider process restart before acknowledgement; the
+  stand-in recovers the mapping and journal in a fresh adapter, not the real
+  provider process or host storage.
 - Device pairing, revocation and TLS termination owned by the enclosing
   protected endpoint.
 
