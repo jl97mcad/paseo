@@ -49,6 +49,13 @@ function tempDirectory(prefix: string): string {
   return directory;
 }
 
+function readAttempts(directory: string): { id: string; result?: unknown }[] {
+  const journal = JSON.parse(readFileSync(join(directory, "conversation.json"), "utf8")) as {
+    attempts: { id: string; result?: unknown }[];
+  };
+  return journal.attempts;
+}
+
 async function waitFor<T>(label: string, read: () => T | undefined | false): Promise<T> {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     const value = read();
@@ -712,6 +719,136 @@ test("binds each delivery ID to one kind, prompt and item", async () => {
   expect(active.value).not.toBe("turn-1");
   auto.value = false;
   source.role = "reader";
+});
+
+test("withholds the first reply after reassignment following a permitted read", async () => {
+  const { cwd, pi, assignments, work, callTool } = await setup();
+  await work.start("attempt");
+  await expect(
+    driveTurn(work, pi, {
+      id: "turn-1",
+      prompt: "read the assigned item",
+      answer: "read evidence",
+      callTool,
+      async onPrompt(session) {
+        emitToolRequest(session, "request", {
+          callId: "call",
+          arguments: { read: "item", number: 1 },
+        });
+        expect(await expectToolResponse(session, 0)).toEqual({ value: "read evidence" });
+        assignments["turn-1"] = { item: SECOND, seat: "reader" };
+      },
+    }),
+  ).rejects.toThrow("Protected assignment changed");
+  await expect(work.status("turn-1")).rejects.toThrow("Protected assignment changed");
+  expect(readAttempts(cwd).at(-1)).not.toHaveProperty("result");
+
+  assignments["turn-1"] = { item: FIRST, seat: "reader" };
+  await expect(work.status("turn-1")).resolves.toEqual({
+    id: "turn-1",
+    holder: THREAD,
+    state: "done",
+    answer: "read evidence",
+  });
+  expect(pi.latestSession().prompts).toHaveLength(1);
+});
+
+test("withholds a reply when the assignment changes during receipt health", async () => {
+  const { pi, assignments, work, transport, callTool } = await setup();
+  await work.start("attempt");
+  const health = transport.health;
+  await expect(
+    driveTurn(work, pi, {
+      id: "turn-1",
+      prompt: "read the assigned item",
+      answer: "read evidence",
+      callTool,
+      async onPrompt() {
+        transport.health = async () => {
+          const current = await health();
+          assignments["turn-1"] = { item: SECOND, seat: "reader" };
+          return current;
+        };
+      },
+    }),
+  ).rejects.toThrow("Protected assignment changed");
+});
+
+test("withholds a reply when the assignment changes at the result write", async () => {
+  const { cwd, pi, source, work, callTool } = await setup();
+  await work.start("attempt");
+  const assignment = source.assignment;
+  source.assignment = (key) => {
+    const entry = readAttempts(cwd).at(-1);
+    return entry?.id === key && entry.result ? { item: SECOND, seat: "reader" } : assignment(key);
+  };
+  await expect(
+    driveTurn(work, pi, {
+      id: "turn-1",
+      prompt: "read the assigned item",
+      answer: "read evidence",
+      callTool,
+    }),
+  ).rejects.toThrow("Protected assignment changed");
+  await expect(work.status("turn-1")).rejects.toThrow("Protected assignment changed");
+
+  source.assignment = assignment;
+  await expect(work.status("turn-1")).resolves.toEqual({
+    id: "turn-1",
+    holder: THREAD,
+    state: "done",
+    answer: "read evidence",
+  });
+  expect(pi.latestSession().prompts).toHaveLength(1);
+});
+
+test.each(["dispatch health", "claim write"])(
+  "refuses to send when the assignment changes at %s",
+  async (boundary) => {
+    const { cwd, work, source, transport, assignments, callTool } = await setup();
+    await work.start("attempt");
+    if (boundary === "dispatch health") {
+      const health = transport.health;
+      transport.health = async () => {
+        const current = await health();
+        assignments["turn-1"] = { item: SECOND, seat: "reader" };
+        return current;
+      };
+    } else {
+      const assignment = source.assignment;
+      source.assignment = (key) =>
+        readAttempts(cwd).at(-1)?.id === key ? { item: SECOND, seat: "reader" } : assignment(key);
+    }
+    transport.turn = async () => {
+      throw new Error("unexpected turn dispatch");
+    };
+    await expect(work.send(THREAD, "turn-1", "assigned task", callTool)).rejects.toThrow(
+      "Protected assignment changed",
+    );
+    expect(readAttempts(cwd).map((entry) => entry.id)).toEqual(
+      boundary === "dispatch health" ? ["attempt"] : ["attempt", "turn-1"],
+    );
+  },
+);
+
+test("withholds the start receipt when the role changes during launch", async () => {
+  const { pi, source, work, transport } = await setup();
+  const start = transport.start;
+  transport.start = async (key, params) => {
+    const result = await start(key, params);
+    source.role = "other";
+    return result;
+  };
+  await expect(work.start("attempt")).rejects.toThrow("Protected role changed");
+  await expect(work.status("attempt")).rejects.toThrow("Protected role changed");
+
+  source.role = "reader";
+  await expect(work.start("attempt")).resolves.toEqual({
+    id: "attempt",
+    holder: THREAD,
+    state: "done",
+  });
+  expect(pi.recordedLaunches).toHaveLength(1);
 });
 
 test("rejects mismatched receipts, missing answers and concurrent duplicate sends", async () => {

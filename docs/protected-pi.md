@@ -57,8 +57,9 @@ assignment is refused. The transport persists its provider mapping and
 receipts in a protected state directory before dispatch and after completion,
 and the work adapter persists its attempt journal in the same protected
 directory. Both writers sync the pending file before rename and the parent
-directory afterward. Recovery requires the original journal claim and its
-current assignment before it can return a receipt by delivery ID.
+directory afterward. Both the first reply and later status checks release a
+receipt only while the original journal claim still matches the host's
+current binding.
 
 The transport records `running` before dispatch and `done` or `failed` after
 it. A `done` receipt must carry an answer; a failed, mismatched, missing-ID or

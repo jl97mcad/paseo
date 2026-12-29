@@ -1010,29 +1010,30 @@ export function protectedPiWork(
     }
   };
 
-  const reconcile = async (
+  const settle = async (
+    attempt: AttemptRecord,
     raw: unknown,
-    expectedId: string,
-    expectedHolder: string,
-    kind: "start" | "send",
+    cached = false,
   ): Promise<ProtectedPiReceipt> => {
     const result = protectedPiReceipt.parse(raw);
     const hasAnswer = result.answer !== undefined;
     if (
-      result.id !== expectedId ||
-      result.holder !== expectedHolder ||
-      (kind === "start" && (result.state !== "done" || hasAnswer)) ||
-      (kind === "send" &&
+      result.id !== attempt.id ||
+      result.holder !== boundThread ||
+      (attempt.kind === "start" && (result.state !== "done" || hasAnswer)) ||
+      (attempt.kind === "send" &&
         ((result.state === "running" && hasAnswer) ||
           (result.state === "done" && !hasAnswer) ||
           (result.state === "failed" && hasAnswer)))
     ) {
       throw new Error("Protected Pi receipt refused");
     }
-    if (kind === "send" && result.state === "running") {
-      // A running delivery is still bound to the live session, not a result.
-    } else {
-      await live(result.holder);
+    if (result.state !== "running") await live(result.holder);
+    requireAttemptBinding(attempt);
+    if (!cached) {
+      attempt.result = result;
+      await saveJournal();
+      requireAttemptBinding(attempt);
     }
     return result;
   };
@@ -1045,14 +1046,7 @@ export function protectedPiWork(
     const cached =
       attempt.result && attempt.result.state !== "running" ? attempt.result : undefined;
     const raw = cached ?? (await transport.status(delivery));
-    const result = await reconcile(raw, delivery, boundThread, attempt.kind);
-    requireAttemptBinding(attempt);
-    if (!cached) {
-      attempt.result = result;
-      await saveJournal();
-      requireAttemptBinding(attempt);
-    }
-    return result;
+    return settle(attempt, raw, cached !== undefined);
   };
 
   return {
@@ -1085,9 +1079,11 @@ export function protectedPiWork(
       try {
         const before = await live(null);
         if (before.busy) throw new Error("Protected Pi busy");
+        requireAttemptBinding(attempt);
         launchRole = role;
         attempts.push(attempt);
         await saveJournal();
+        requireAttemptBinding(attempt);
         const started = await transport.start(parsedKey, {
           provider: route.provider,
           profile: route.profile,
@@ -1103,10 +1099,7 @@ export function protectedPiWork(
             },
           ],
         });
-        const result = await reconcile(started, parsedKey, boundThread, "start");
-        attempt.result = result;
-        await saveJournal();
-        return result;
+        return await settle(attempt, started);
       } finally {
         dispatching = false;
       }
@@ -1156,9 +1149,11 @@ export function protectedPiWork(
           role: bound.role,
           at: new Date().toISOString(),
         };
+        requireAttemptBinding(attempt);
         attempts.push(attempt);
         await saveJournal();
         const used = new Set<string>();
+        requireAttemptBinding(attempt);
         const result = await transport.turn(
           delivery,
           { threadId: thread, input: [{ type: "text", text: promptText }] },
@@ -1194,10 +1189,7 @@ export function protectedPiWork(
             return answer;
           },
         );
-        const receipt = await reconcile(result, delivery, thread, "send");
-        attempt.result = receipt;
-        await saveJournal();
-        return receipt;
+        return await settle(attempt, result);
       } finally {
         dispatching = false;
       }
