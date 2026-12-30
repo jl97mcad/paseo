@@ -61,7 +61,8 @@ else {
     item: mode.item ?? request.item,
     read: request.read,
     origin: "box/" + request.read,
-    read_at: "2026-01-01T00:00:00Z",
+    // The reader says when in seconds since 1970, with a fraction.
+    read_at: 1767225600.5,
     evidence: "all well",
   };
   console.log(JSON.stringify({ ok: true, evidence: JSON.stringify(source) }));
@@ -262,7 +263,7 @@ test("a runner's exchanges run a whole turn with one read, and act once for each
     state: "done",
     answer: "The host is up.",
     substantive: true,
-    evidence: "host from box/host at 2026-01-01T00:00:00Z",
+    evidence: "host from box/host at 2026-01-01T00:00:00.500Z",
     read: ids,
   };
   expect(await settled(door, delivery)).toEqual(done);

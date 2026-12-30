@@ -123,7 +123,8 @@ const sourceRecord = z.object({
   item: z.string(),
   read: z.string(),
   origin: z.string().min(1),
-  read_at: z.string().min(1),
+  // Seconds since 1970, as the reader's clock gives them.
+  read_at: z.number().positive(),
 });
 const assignmentReply = z.object({ item: z.string(), seat: z.string() });
 
@@ -461,7 +462,8 @@ export function createProtectedPiDoor(options: ProtectedPiDoorOptions): Protecte
         }
         await requireAssignment(attempt, env, signal);
         signal.throwIfAborted();
-        reads.push({ ...args, origin: source.origin, readAt: source.read_at });
+        const readAt = new Date(source.read_at * 1000).toISOString();
+        reads.push({ ...args, origin: source.origin, readAt });
         return evidence;
       },
     });

@@ -16,7 +16,8 @@ Name the runner's two commands in `$PASEO_HOME/config.json` and restart the daem
 }
 ```
 
-Without this setting the daemon has no such door. Both commands run without a shell.
+Without this setting the daemon has no such door. Both commands run without a shell. Name a `runner`
+path that follows the runner's updates, so that it reads the same register as the one that asks.
 
 ## One exchange
 
@@ -60,7 +61,7 @@ the item. Paseo asks before and after each read, and waits 20 seconds.
   is a refusal.
 - `{"seat": "name", "item": "<uuid>", "read": "<read>"}`, with `"number"` for a numbered read, gives
   `{"ok": true, "evidence": "<JSON text>"}`. The text has `role`, `item` and `read` as asked, `origin`
-  and `read_at`. The model gets it whole.
+  and `read_at` in seconds since 1970. The model gets it whole.
 
 A read is refused, and the turn goes on without it, when either command fails or is late, the
 assignment differs, or the reader answers something else. A turn has at most 30 tool calls.
