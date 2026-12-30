@@ -1028,7 +1028,7 @@ function isProcessExitEvent(
   return event.type === "process_exit" && typeof event.error === "string";
 }
 
-function isPiAgentSessionEvent(event: PiRuntimeEvent): event is PiAgentSessionEvent {
+export function isPiAgentSessionEvent(event: PiRuntimeEvent): event is PiAgentSessionEvent {
   switch (event.type) {
     case "thinking_level_changed":
       return typeof event.level === "string" && normalizePiThinkingOption(event.level) !== null;
