@@ -276,6 +276,16 @@ export const PersistedConfigSchema = z
         autoArchiveAfterMerge: z.boolean().optional(),
         enableTerminalAgentHooks: z.boolean().optional(),
         appendSystemPrompt: z.string().optional(),
+        protectedPi: z
+          .object({
+            runner: z.array(z.string().min(1)).min(1),
+            reader: z.array(z.string().min(1)).min(1),
+          })
+          .strict()
+          .optional()
+          .describe(
+            "Commands of a runner of the same login: the program that says which item a turn has, and the reader of its sources. With both, the daemon serves `paseo protected-pi`. Read at startup.",
+          ),
         terminalProfiles: z.array(TerminalProfileSchema).optional(),
         agentProfiles: z.array(AgentProfileSchema).optional(),
         cors: z

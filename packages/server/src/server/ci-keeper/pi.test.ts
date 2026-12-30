@@ -1,7 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -10,391 +10,287 @@ import { pathToFileURL } from "node:url";
 import pino from "pino";
 import { afterEach, expect, test } from "vitest";
 
-import { PiRpcAgentClient } from "../agent/providers/pi/agent.js";
 import { PiCliRuntime } from "../agent/providers/pi/cli-runtime.js";
+import type { PiRuntime, PiStartSessionInput } from "../agent/providers/pi/runtime.js";
 import { FakePi, type FakePiSession } from "../agent/providers/pi/test-utils/fake-pi.js";
-import { buildProviderRegistry } from "../agent/provider-registry.js";
-import {
-  createProtectedPiTransport,
-  PROTECTED_PI_TOOL_PREFIX,
-  protectedPiRoute,
-  protectedPiSessionConfig,
-  protectedPiWork,
-  type ProtectedPiReads,
-  type ProtectedPiSource,
-  type ProtectedPiToolCall,
-  type ProtectedPiTransport,
-  verifyLoadedProtectedPi,
-} from "./pi.js";
+import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
+import { readLocalCredential } from "../local-credential.js";
+import { createProtectedPiDoor, type DoorReply, type ProtectedPiDoor } from "./pi-door.js";
+import { PROTECTED_PI_TOOL_PREFIX } from "./pi.js";
 
 const logger = pino({ level: "silent" });
-const THREAD = "protected-thread";
-const FIRST = "11111111-1111-4111-8111-111111111111";
-const SECOND = "22222222-2222-4222-8222-222222222222";
-const DEEPSEEK = { provider: "deepseek", id: "deepseek-flash", reasoning: true } as const;
-const READS: ProtectedPiReads = {
-  reader: {
-    status: {},
-    item: { numbered: true },
-  },
-  other: {
-    host: {},
-  },
+const MODEL = { provider: "deepseek", id: "deepseek-flash", reasoning: true } as const;
+const ROUTE = { provider: "pi", model: "deepseek/deepseek-flash", thinking: "low" };
+const SEAT = "alpha";
+const ITEM = "11111111-1111-4111-8111-111111111111";
+const OTHER_ITEM = "22222222-2222-4222-8222-222222222222";
+const BRIEF = "You are the seat alpha. Close your work with a shell command.";
+const RUNNER_ENV = { RUNNER_HOME: "/runner/home" };
+const WORDS = "Is the host up?";
+
+// Stand-ins for the two commands of the runner. Each writes down what it was asked.
+const RUNNER_SCRIPT = `
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const [folder, verb, id] = process.argv.slice(2);
+const path = folder + "/runner.json";
+const state = JSON.parse(readFileSync(path, "utf8"));
+const asked = { verb, id, home: process.env.RUNNER_HOME ?? null };
+appendFileSync(folder + "/runner.log", JSON.stringify(asked) + "\\n");
+const now = state.next.length > 1 ? state.next.shift() : state.next[0];
+writeFileSync(path, JSON.stringify(state));
+if (verb !== "assignment" || !now) process.exitCode = 2;
+else console.log(JSON.stringify(now));
+`;
+const READER_SCRIPT = `
+import { appendFileSync, readFileSync } from "node:fs";
+const folder = process.argv[2];
+const request = JSON.parse(readFileSync(0, "utf8"));
+appendFileSync(folder + "/reader.log", JSON.stringify(request) + "\\n");
+const mode = JSON.parse(readFileSync(folder + "/reader.json", "utf8"));
+const reads = {
+  host: { numbered: false, proves: "whether the host is up" },
+  pull: { numbered: true, proves: "one pull request" },
 };
+if (!["alpha", "bravo", "charlie"].includes(request.seat)) process.exitCode = 1;
+else if (!request.read) console.log(JSON.stringify({ ok: true, reads }));
+else if (mode.fail === "exit") process.exitCode = 1;
+else if (mode.fail === "no") console.log(JSON.stringify({ ok: false }));
+else {
+  const source = {
+    role: request.seat,
+    item: mode.item ?? request.item,
+    read: request.read,
+    origin: "box/" + request.read,
+    read_at: "2026-01-01T00:00:00Z",
+    evidence: "all well",
+  };
+  console.log(JSON.stringify({ ok: true, evidence: JSON.stringify(source) }));
+}
+`;
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
-  while (cleanups.length > 0) {
-    await cleanups.pop()?.();
-  }
+  while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-function tempDirectory(prefix: string): string {
-  const directory = mkdtempSync(join(tmpdir(), prefix));
+function tempDirectory(): string {
+  const directory = mkdtempSync(join(tmpdir(), "protected-pi-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
 }
 
-function readAttempts(directory: string): { id: string; result?: unknown }[] {
-  const journal = JSON.parse(readFileSync(join(directory, "conversation.json"), "utf8")) as {
-    attempts: { id: string; result?: unknown }[];
-  };
-  return journal.attempts;
-}
-
-async function waitFor<T>(label: string, read: () => T | undefined | false): Promise<T> {
-  for (let attempt = 0; attempt < 500; attempt += 1) {
-    const value = read();
+async function waitFor<T>(
+  label: string,
+  read: () => T | undefined | false | Promise<T | undefined | false>,
+): Promise<T> {
+  for (let tries = 0; tries < 1000; tries += 1) {
+    const value = await read();
     if (value) return value;
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-function fakePi(input?: {
-  model?: { provider: string; id: string } | null;
-  thinking?: "low" | "high";
-  sessionId?: string;
-}): FakePi {
-  const pi = new FakePi();
-  pi.queueSessionSetup((session) => {
-    let loadedModel: { provider: string; id: string; reasoning: boolean } | null;
-    if (input?.model === undefined) {
-      loadedModel = { ...DEEPSEEK };
-    } else if (input.model === null) {
-      loadedModel = null;
-    } else {
-      loadedModel = { ...input.model, reasoning: true };
-    }
-    session.state = {
-      ...session.state,
-      model: loadedModel,
-      thinkingLevel: input?.thinking ?? "low",
-      sessionId: input?.sessionId ?? THREAD,
-    };
-  });
-  return pi;
-}
+/** A Pi that loads the direct model, and remembers every process that was started. */
+class SeatPi extends FakePi {
+  readonly started: FakePiSession[] = [];
+  model: { provider: string; id: string; reasoning: boolean } = MODEL;
+  /** Holds back every start until it settles. */
+  startup: Promise<void> = Promise.resolve();
 
-function binding(
-  assignments: Record<string, { item: string; seat: string }>,
-  active: ProtectedPiSource["active"],
-  role: { value: string | null } = { value: "reader" },
-): ProtectedPiSource & { role: string | null } {
-  return {
-    get role() {
-      return role.value;
-    },
-    set role(value: string | null) {
-      role.value = value;
-    },
-    active,
-    assignment: (turn) => {
-      const found = assignments[turn];
-      if (!found) throw new Error("register away");
-      return found;
-    },
-  };
-}
-
-function emitToolRequest(
-  session: FakePiSession,
-  id: string,
-  call: { callId: string; tool?: string; arguments: unknown },
-): void {
-  const title =
-    PROTECTED_PI_TOOL_PREFIX +
-    Buffer.from(
-      JSON.stringify({
-        tool: call.tool ?? "company",
-        callId: call.callId,
-        arguments: call.arguments,
-      }),
-      "utf8",
-    ).toString("base64url");
-  session.emit({
-    type: "extension_ui_request",
-    id,
-    method: "input",
-    title,
-  });
-}
-
-async function expectToolResponse(
-  session: FakePiSession,
-  before: number,
-): Promise<{ value?: string; cancelled?: boolean; confirmed?: boolean }> {
-  const response = await waitFor(
-    "extension response",
-    () => session.extensionUiResponses[before]?.response,
-  );
-  return response;
-}
-
-async function setup(options?: {
-  model?: { provider: string; id: string } | null;
-  thinking?: "low" | "high";
-  assignments?: Record<string, { item: string; seat: string }>;
-  reads?: ProtectedPiReads;
-}) {
-  const cwd = tempDirectory("protected-pi-cwd-");
-  const pi = fakePi(options);
-  const transport = createProtectedPiTransport({ logger, cwd, runtime: pi });
-  cleanups.push(() => transport.close());
-  const active = { value: null as string | null };
-  const auto = { value: true };
-  const role = { value: "reader" as string | null };
-  let delivery: string | undefined;
-  const nativeAssignment = { value: undefined as { item: string; seat: string } | undefined };
-  const assignments = options?.assignments ?? {
-    "turn-1": { item: FIRST, seat: "reader" },
-    "turn-2": { item: FIRST, seat: "reader" },
-    "turn-3": { item: FIRST, seat: "reader" },
-    "turn-4": { item: FIRST, seat: "reader" },
-    "turn-5": { item: FIRST, seat: "reader" },
-    "turn-6": { item: FIRST, seat: "reader" },
-  };
-  function nativeTurn() {
-    if (!delivery) return null;
-    const stored = JSON.parse(readFileSync(join(cwd, "protected-pi-provider.json"), "utf8")) as {
-      records: Array<{ id: string; state: string; nativeTurnId?: string }>;
-    };
-    return (
-      stored.records.find((row) => row.id === delivery && row.state === "running")?.nativeTurnId ??
-      null
-    );
+  override async startSession(input: PiStartSessionInput): Promise<FakePiSession> {
+    const live = await super.startSession(input);
+    await this.startup;
+    live.state = { ...live.state, model: this.model, thinkingLevel: "low" };
+    this.started.push(live);
+    return live;
   }
 
-  const source = binding(assignments, () => (auto.value ? nativeTurn() : active.value), role);
-  const deliveryAssignment = source.assignment;
-  source.assignment = (turn) => {
-    if (delivery && turn === nativeTurn()) {
-      return nativeAssignment.value ?? deliveryAssignment(delivery);
-    }
-    return deliveryAssignment(turn);
-  };
-  const reads = options?.reads ?? READS;
-  const calls: ProtectedPiToolCall[] = [];
-  const work = protectedPiWork(
-    {
-      health: () => transport.health(),
-      status: (key) => transport.status(key),
-      start: (key, params) => transport.start(key, params),
-      async turn(key, params, onTool) {
-        delivery = key;
-        try {
-          return await transport.turn(key, params, onTool);
-        } finally {
-          delivery = undefined;
-        }
-      },
-    },
-    { source, reads, directory: cwd },
-  );
-  const callTool = async (call: ProtectedPiToolCall) => {
-    calls.push(call);
-    return "read evidence";
-  };
+  prompted(words: string): Promise<FakePiSession> {
+    return waitFor(`the prompt ${words}`, () =>
+      this.started.find((live) => live.prompts[0]?.message === words),
+    );
+  }
+}
+
+function standIns() {
+  const folder = tempDirectory();
+  const runner = join(folder, "runner.mjs");
+  const reader = join(folder, "reader.mjs");
+  writeFileSync(runner, RUNNER_SCRIPT);
+  writeFileSync(reader, READER_SCRIPT);
+  function runnerSays(...next: Array<{ item: string; seat: string } | null>): void {
+    writeFileSync(join(folder, "runner.json"), JSON.stringify({ next }));
+  }
+  function readerDoes(mode: { fail?: "exit" | "no"; item?: string }): void {
+    writeFileSync(join(folder, "reader.json"), JSON.stringify(mode));
+  }
+  function log(name: "runner" | "reader"): Array<Record<string, unknown>> {
+    const text = readFileSync(join(folder, `${name}.log`), "utf8").trim();
+    return text.split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+  runnerSays({ item: ITEM, seat: SEAT });
+  readerDoes({});
   return {
-    cwd,
-    pi,
-    transport,
-    active,
-    auto,
-    role,
-    nativeAssignment,
-    nativeTurn,
-    assignments,
-    source,
-    reads,
-    calls,
-    callTool,
-    work,
+    folder,
+    journal: join(folder, "journal"),
+    commands: {
+      runner: [process.execPath, runner, folder],
+      reader: [process.execPath, reader, folder],
+    },
+    runnerSays,
+    readerDoes,
+    log,
   };
 }
 
-async function driveTurn(
-  work: ReturnType<typeof protectedPiWork>,
-  pi: FakePi,
-  input: {
-    id: string;
-    prompt: string;
-    answer: string;
-    callTool: (call: ProtectedPiToolCall) => Promise<string>;
-    aborted?: boolean;
-    onPrompt?: (session: FakePiSession) => Promise<void>;
-  },
-) {
-  const session = pi.latestSession();
-  const prompts = session.prompts.length;
-  const pending = work.send(THREAD, input.id, input.prompt, input.callTool);
-  await waitFor("prompt", () => session.prompts.length === prompts + 1);
-  await input.onPrompt?.(session);
-  session.emit({
-    type: "message_update",
-    message: { role: "assistant", content: [] },
-    assistantMessageEvent: { type: "text_delta", delta: input.answer },
-  });
-  session.finishTurn({
-    role: "assistant",
-    content: [{ type: "text", text: input.answer }],
-    stopReason: input.aborted ? "aborted" : "stop",
-  });
-  return await pending;
+function setup(runtime?: PiRuntime) {
+  const made = standIns();
+  const pi = new SeatPi();
+  /** A second door over the same journal is the daemon after a restart. */
+  function open(): ProtectedPiDoor {
+    const door = createProtectedPiDoor({
+      logger,
+      directory: made.journal,
+      runtime: runtime ?? pi,
+      ...made.commands,
+    });
+    cleanups.push(() => door.close());
+    return door;
+  }
+  return { ...made, pi, open, door: open() };
 }
 
-test("uses Paseo's Pi selection for direct deepseek/deepseek-flash at low thinking", async () => {
-  const registry = buildProviderRegistry(logger, {
-    providerOverrides: {
-      "pi-alt": { extends: "pi", label: "Alternate Pi profile" },
-    },
-  });
-  expect(registry.pi?.derivedFromProviderId).toBeNull();
-  expect(registry["pi-alt"]?.derivedFromProviderId).toBe("pi");
-  expect(
-    protectedPiRoute({
-      selection: "pi/deepseek/deepseek-flash",
-      thinking: "low",
-      definitions: registry,
-    }),
-  ).toEqual({
-    provider: "pi",
+function ask(door: ProtectedPiDoor, op: string, body: object = {}, seat = SEAT) {
+  return door.exchange({ op, seat, ...body }, RUNNER_ENV);
+}
+
+function startBody(attempt: string, changed: object = {}) {
+  return {
+    id: attempt,
+    item: ITEM,
+    ...ROUTE,
     profile: "direct",
-    model: "deepseek/deepseek-flash",
-    thinking: "low",
-  });
-  for (const input of [
-    { selection: "pi-alt/deepseek/deepseek-flash", thinking: "low" },
-    { selection: "pi/openrouter/deepseek/deepseek-v4.1-flash-1214", thinking: "low" },
-    { selection: "pi/deepseek/deepseek-flash", thinking: "high" },
-    { selection: "pi/deepseek/deepseek-flash", thinking: "off" },
-    { selection: "codex/deepseek/deepseek-flash", thinking: "low" },
-  ]) {
-    expect(() => protectedPiRoute({ ...input, definitions: registry })).toThrow(
-      "Protected Pi route refused",
-    );
-  }
-
-  const cwd = tempDirectory("protected-pi-selection-");
-  const pi = fakePi();
-  const session = await new PiRpcAgentClient({ logger, runtime: pi }).createSession(
-    protectedPiSessionConfig(cwd),
-  );
-  cleanups.push(() => session.close());
-  expect(pi.recordedLaunches).toHaveLength(1);
-  const launch = pi.recordedLaunches[0];
-  expect(launch).toMatchObject({
-    model: "deepseek/deepseek-flash",
-    thinkingOptionId: "low",
-    noSession: true,
-  });
-  expect(launch?.argv).toEqual(
-    expect.arrayContaining([
-      "--model",
-      "deepseek/deepseek-flash",
-      "--thinking",
-      "low",
-      "--no-session",
-    ]),
-  );
-  expect(launch?.argv).not.toContain("--mcp-config");
-  const info = await session.getRuntimeInfo();
-  expect(info).toMatchObject({
-    provider: "pi",
-    model: "deepseek/deepseek-flash",
-    thinkingOptionId: "low",
-  });
-  verifyLoadedProtectedPi(info);
-  expect(() =>
-    verifyLoadedProtectedPi({
-      ...info,
-      model: "openrouter/deepseek/deepseek-v4.1-flash-1214",
-    }),
-  ).toThrow("Protected Pi loaded route refused");
-  expect(() => verifyLoadedProtectedPi({ ...info, thinkingOptionId: "high" })).toThrow(
-    "Protected Pi loaded route refused",
-  );
-
-  const profileStub: ProtectedPiTransport = {
-    async health() {
-      return {
-        provider: "pi",
-        profile: "work",
-        model: "deepseek/deepseek-flash",
-        thinking: "low",
-        capacity: 1,
-        holder: null,
-        busy: false,
-      };
-    },
-    async status() {
-      return undefined;
-    },
-    async start() {
-      return {};
-    },
-    async turn() {
-      return {};
-    },
+    approvalPolicy: "never",
+    sandbox: "read-only",
+    brief: BRIEF,
+    ...changed,
   };
-  await expect(
-    protectedPiWork(profileStub, {
-      source: binding({}, () => null),
-      reads: READS,
-      directory: cwd,
-    }).health(),
-  ).rejects.toThrow();
+}
+
+function turnBody(delivery: string, attempt: string, thread: unknown, words = WORDS) {
+  return {
+    id: delivery,
+    attempt,
+    item: ITEM,
+    threadId: thread,
+    input: [{ type: "text", text: words }],
+  };
+}
+
+async function begin(door: ProtectedPiDoor, options: { seat?: string; words?: string } = {}) {
+  const attempt = randomUUID();
+  const delivery = randomUUID();
+  const ready = await ask(door, "start", startBody(attempt), options.seat);
+  const body = turnBody(delivery, attempt, ready.thread, options.words);
+  const running = await ask(door, "turn", body, options.seat);
+  return { attempt, delivery, ready, body, running };
+}
+
+function settled(door: ProtectedPiDoor, delivery: string, seat = SEAT): Promise<DoorReply> {
+  return waitFor("the turn to settle", async () => {
+    const reply = await ask(door, "status", { id: delivery }, seat);
+    return reply.state !== "running" && reply;
+  });
+}
+
+function finish(live: FakePiSession, text: string, stopReason: "stop" | "aborted" = "stop") {
+  live.finishTurn({ role: "assistant", content: [{ type: "text", text }], stopReason });
+}
+
+async function callTool(live: FakePiSession, input: object, callId = "call-1") {
+  const before = live.extensionUiResponses.length;
+  const request = Buffer.from(JSON.stringify({ callId, input })).toString("base64url");
+  live.emit({
+    type: "extension_ui_request",
+    id: `ask-${callId}`,
+    method: "input",
+    title: PROTECTED_PI_TOOL_PREFIX + request,
+  });
+  return waitFor("the tool's answer", () => live.extensionUiResponses[before]?.response);
+}
+
+test("a runner's exchanges run a whole turn with one read, and act once for each id", async () => {
+  const { door, pi, log } = setup();
+  expect(await ask(door, "health")).toEqual({ ok: true, ...ROUTE, profile: "direct", busy: false });
+  const attempt = randomUUID();
+  const delivery = randomUUID();
+  expect(await ask(door, "status", { id: attempt })).toEqual({
+    ok: true,
+    id: attempt,
+    state: "absent",
+  });
+
+  const starts = await Promise.all(
+    Array.from({ length: 22 }, () => ask(door, "start", startBody(attempt))),
+  );
+  const ready = starts[0]!;
+  expect(ready).toMatchObject({ ok: true, id: attempt, state: "ready", ...ROUTE });
+  expect(new Set(starts.map((reply) => JSON.stringify(reply))).size).toBe(1);
+  expect(await ask(door, "status", { id: attempt })).toEqual(ready);
+  expect(pi.started).toHaveLength(0);
+  const ids = { holder: ready.holder, thread: ready.thread, turn: ready.turn };
+
+  const body = turnBody(delivery, attempt, ready.thread);
+  const turns = await Promise.all(Array.from({ length: 19 }, () => ask(door, "turn", body)));
+  const running = { ok: true, id: delivery, state: "running", ...ROUTE, ...ids };
+  for (const reply of turns) expect(reply).toEqual(running);
+  const live = await pi.prompted(WORDS);
+  expect((await ask(door, "health")).busy).toBe(true);
+
+  const answered = await callTool(live, { read: "host" });
+  expect(JSON.parse(answered.value!)).toMatchObject({ item: ITEM, origin: "box/host" });
+  expect(log("runner")).toEqual([
+    { verb: "assignment", id: ready.turn, home: "/runner/home" },
+    { verb: "assignment", id: ready.turn, home: "/runner/home" },
+  ]);
+  expect(log("reader").at(-1)).toEqual({ seat: SEAT, item: ITEM, read: "host" });
+
+  finish(live, "  The host is up.  ");
+  const done = {
+    ...running,
+    state: "done",
+    answer: "The host is up.",
+    substantive: true,
+    evidence: "host from box/host at 2026-01-01T00:00:00Z",
+    read: ids,
+  };
+  expect(await settled(door, delivery)).toEqual(done);
+  expect(live.closeCalls).toBeGreaterThan(0);
+  expect(await ask(door, "turn", body)).toEqual(done);
+
+  const ended = { ok: true, id: attempt, state: "ended", ...ROUTE, ...ids };
+  expect(await ask(door, "end", { id: attempt })).toEqual(ended);
+  expect(await ask(door, "end", { id: attempt })).toEqual(ended);
+  expect(await ask(door, "status", { id: attempt })).toEqual(ended);
+  expect(await ask(door, "status", { id: delivery })).toEqual(done);
+  expect(await ask(door, "start", startBody(attempt))).toEqual(ended);
+  const later = randomUUID();
+  expect(await ask(door, "turn", turnBody(later, attempt, ready.thread))).toEqual({
+    ...running,
+    id: later,
+    state: "failed",
+  });
+  expect(pi.started).toHaveLength(1);
+  expect(pi.started[0]!.prompts).toHaveLength(1);
 });
 
-test("rejects alternate loaded models and thinking levels on start", async () => {
-  for (const options of [
-    { model: { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1214" } },
-    { model: { provider: "deepseek", id: "deepseek-v4-pro" } },
-    { thinking: "high" as const },
-  ]) {
-    const { work } = await setup(options);
-    await expect(work.start("attempt")).rejects.toThrow();
-  }
-});
-
-test("a protected Pi turn exposes one assigned read tool and enforces its host binding", async () => {
-  const {
-    pi,
-    transport,
-    active,
-    auto,
-    source,
-    assignments,
-    calls,
-    callTool,
-    work,
-    nativeTurn,
-    nativeAssignment,
-  } = await setup();
-  const started = await work.start("attempt");
-  expect(started).toEqual({ id: "attempt", holder: THREAD, state: "done" });
-  const launch = pi.recordedLaunches[0];
-  expect(launch?.argv).toEqual(
+test("the model gets the brief, the words about its one tool, and nothing but that tool", async () => {
+  const { door, pi } = setup();
+  await begin(door);
+  const live = await pi.prompted(WORDS);
+  const launch = pi.recordedLaunches[0]!;
+  expect(launch.argv).toEqual(
     expect.arrayContaining([
       "--no-extensions",
       "--no-mcp",
@@ -403,684 +299,245 @@ test("a protected Pi turn exposes one assigned read tool and enforces its host b
       "--no-prompt-templates",
       "--no-themes",
       "--no-builtin-tools",
-      "--model",
-      "deepseek/deepseek-flash",
-      "--thinking",
-      "low",
       "--no-session",
+      "deepseek/deepseek-flash",
+      "low",
     ]),
   );
-  const extensionPath = launch?.extensionPaths?.[0];
-  expect(extensionPath).toBeDefined();
-  expect(readFileSync(extensionPath!, "utf8")).toContain("pi.setActiveTools([config.tool.name])");
-  expect(readFileSync(extensionPath!, "utf8")).toContain("outside protected turn");
+  expect(launch.extensionPaths).toHaveLength(1);
 
-  const tools: Array<{ name: string; parameters: Record<string, unknown> }> = [];
-  const listeners = new Map<string, (event: unknown, ctx?: unknown) => unknown>();
-  let activeTools: string[] | undefined;
+  type Handler = (event: unknown, ctx?: unknown) => unknown;
+  const handlers = new Map<string, Handler>();
+  const tools: Array<{ name: string; description: string; parameters: unknown }> = [];
+  let activeTools: string[] = [];
   const api = {
-    on(name: string, handler: (event: unknown, ctx?: unknown) => unknown) {
-      listeners.set(name, handler);
-    },
-    registerTool(tool: { name: string; parameters: Record<string, unknown> }) {
-      tools.push(tool);
-    },
-    setActiveTools(names: string[]) {
-      activeTools = names;
-    },
+    on: (name: string, handler: Handler) => handlers.set(name, handler),
+    registerTool: (tool: (typeof tools)[number]) => tools.push(tool),
+    setActiveTools: (names: string[]) => (activeTools = names),
   };
-  const module = (await import(pathToFileURL(extensionPath!).href)) as {
-    default: (piApi: typeof api) => void;
+  const extension = (await import(pathToFileURL(launch.extensionPaths![0]!).href)) as {
+    default(given: typeof api): void;
   };
-  module.default(api);
-  expect(tools).toHaveLength(1);
-  expect(tools[0]?.name).toBe("company");
-  expect(tools[0]?.parameters).toMatchObject({
-    type: "object",
-    additionalProperties: false,
-    required: ["read"],
-    properties: {
-      read: { enum: ["status", "item"] },
-      number: { type: "integer", minimum: 1 },
-    },
+  extension.default(api);
+  const direct = { model: MODEL, abort: () => undefined };
+  await handlers.get("session_start")!({}, direct);
+
+  expect(activeTools).toEqual(["source"]);
+  expect(tools.map((tool) => tool.name)).toEqual(["source"]);
+  expect(tools[0]!.description).toContain("pull (with number): one pull request");
+  expect(tools[0]!.parameters).toMatchObject({ properties: { read: { enum: ["host", "pull"] } } });
+  const { systemPrompt } = (await handlers.get("before_agent_start")!({}, direct)) as {
+    systemPrompt: string;
+  };
+  expect(systemPrompt.startsWith(`${BRIEF}\n\nYour only tool is source`)).toBe(true);
+  expect(systemPrompt).toContain("at most 8192 characters");
+  expect(await handlers.get("tool_call")!({ toolName: "bash" }, direct)).toEqual({
+    block: true,
+    reason: "outside protected turn",
   });
   let aborted = false;
-  await listeners.get("session_start")?.(
-    {},
-    { model: { provider: "deepseek", id: "deepseek-flash" }, abort: () => undefined },
-  );
-  expect(activeTools).toEqual(["company"]);
-  const blocked = await listeners.get("tool_call")?.(
-    { toolName: "bash" },
-    { model: { provider: "deepseek", id: "deepseek-flash" } },
-  );
-  expect(blocked).toEqual({ block: true, reason: "outside protected turn" });
-  const refused = listeners.get("before_provider_request")?.(
-    { payload: { model: "deepseek-flash" } },
-    {
-      model: { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1214" },
-      abort: () => (aborted = true),
-    },
-  );
+  const elsewhere = { model: { provider: "other", id: "model" }, abort: () => (aborted = true) };
+  expect(handlers.get("before_provider_request")!({ payload: {} }, elsewhere)).toEqual({
+    model: "refused-protected-pi-route",
+  });
   expect(aborted).toBe(true);
-  expect(refused).toEqual({ model: "refused-protected-pi-route" });
+  finish(live, "Nothing read.");
+});
 
-  let encodedTitle = "";
-  const toolResult = await tools[0]?.execute("call-1", { read: "status" }, undefined, undefined, {
-    model: { provider: "deepseek", id: "deepseek-flash" },
-    ui: {
-      input: async (title: string) => {
-        encodedTitle = title;
-        return "read evidence";
-      },
-    },
-  });
-  expect(toolResult).toEqual({
-    content: [{ type: "text", text: "read evidence" }],
-    details: undefined,
-  });
-  expect(encodedTitle.startsWith(PROTECTED_PI_TOOL_PREFIX)).toBe(true);
-  expect(
-    JSON.parse(
-      Buffer.from(encodedTitle.slice(PROTECTED_PI_TOOL_PREFIX.length), "base64url").toString(
-        "utf8",
-      ),
-    ),
-  ).toEqual({ tool: "company", callId: "call-1", arguments: { read: "status" } });
-
-  let firstNativeTurn: string | null = null;
-  const first = await driveTurn(work, pi, {
-    id: "turn-1",
-    prompt: "first task",
-    answer: "first answer",
-    callTool,
-    async onPrompt(session) {
-      const responses = session.extensionUiResponses.length;
-      emitToolRequest(session, "permission-1", {
-        callId: "call-1",
-        arguments: { read: "status" },
-      });
-      expect(await expectToolResponse(session, responses)).toEqual({
-        value: "read evidence",
-      });
-      firstNativeTurn = nativeTurn();
-    },
-  });
-  expect(first).toEqual({
-    id: "turn-1",
-    holder: THREAD,
-    state: "done",
-    answer: "first answer",
-  });
-  expect(firstNativeTurn).toMatch(/^[a-zA-Z0-9_-]+$/);
-  expect(firstNativeTurn).not.toBe("turn-1");
-  expect(calls).toEqual([
-    {
-      threadId: THREAD,
-      turnId: firstNativeTurn,
-      callId: "call-1",
-      tool: "company",
-      arguments: { read: "status" },
-    },
-  ]);
-
-  // A different active turn, foreign item, unknown operation and unknown read
-  // refuse without calling the signer.
-  const rejectionCases: Array<{
-    id: string;
-    call: { callId: string; tool?: string; arguments: unknown };
-    prepare?: () => void;
-    restore?: () => void;
-  }> = [
-    {
-      id: "turn-2",
-      call: { callId: "wrong-turn", arguments: { read: "item", number: 7 } },
-      prepare: () => {
-        auto.value = false;
-        active.value = "other-turn";
-      },
-      restore: () => {
-        auto.value = true;
-        active.value = null;
-      },
-    },
-    {
-      id: "turn-3",
-      call: { callId: "foreign-item", arguments: { read: "status" } },
-      prepare: () => {
-        nativeAssignment.value = { item: SECOND, seat: "reader" };
-      },
-      restore: () => {
-        nativeAssignment.value = undefined;
-      },
-    },
-    {
-      id: "turn-4",
-      call: { callId: "unknown-op", tool: "keeper", arguments: { read: "status" } },
-    },
-    {
-      id: "turn-5",
-      call: { callId: "unknown-read", arguments: { read: "shell" } },
-    },
-  ];
-  for (const rejection of rejectionCases) {
-    auto.value = true;
-    active.value = null;
-    const beforeCalls = calls.length;
-    const result = await driveTurn(work, pi, {
-      id: rejection.id,
-      prompt: `refuse ${rejection.id}`,
-      answer: "refused answer",
-      callTool,
-      async onPrompt(session) {
-        rejection.prepare?.();
-        const responses = session.extensionUiResponses.length;
-        emitToolRequest(session, `permission-${rejection.id}`, rejection.call);
-        expect.soft(await expectToolResponse(session, responses)).toEqual({ cancelled: true });
-        rejection.restore?.();
-      },
+test.each([
+  ["the runner cannot answer", { runner: [null] }],
+  ["the assignment is another item", { runner: [{ item: OTHER_ITEM, seat: SEAT }] }],
+  ["the assignment is another seat", { runner: [{ item: ITEM, seat: "bravo" }] }],
+  ["the assignment goes during the read", { runner: [{ item: ITEM, seat: SEAT }, null] }],
+  ["the reader fails", { reader: { fail: "exit" as const } }],
+  ["the reader says no", { reader: { fail: "no" as const } }],
+  ["the reader answers for another item", { reader: { item: OTHER_ITEM } }],
+  ["the seat has no such read", { input: { read: "mail" } }],
+  ["a number is given where none is taken", { input: { read: "host", number: 1 } }],
+  ["a numbered read has none", { input: { read: "pull" } }],
+])(
+  "refuses a read and makes nothing up when %s",
+  async (_case, how: { runner?: unknown[]; reader?: object; input?: object }) => {
+    const { door, pi, runnerSays, readerDoes } = setup();
+    if (how.runner) runnerSays(...(how.runner as Array<{ item: string; seat: string } | null>));
+    if (how.reader) readerDoes(how.reader);
+    const { delivery } = await begin(door);
+    const live = await pi.prompted(WORDS);
+    expect(await callTool(live, how.input ?? { read: "host" })).toEqual({ cancelled: true });
+    finish(live, "I could not read the host.");
+    const reply = await settled(door, delivery);
+    expect(reply).toMatchObject({
+      state: "done",
+      substantive: false,
+      evidence: "no read gave evidence",
     });
-    expect(result.state).toBe("done");
-    expect.soft(calls).toHaveLength(beforeCalls);
-  }
-
-  assignments["changed-during-read"] = { item: FIRST, seat: "reader" };
-  const beforeChange = calls.length;
-  await driveTurn(work, pi, {
-    id: "changed-during-read",
-    prompt: "read from assigned item",
-    answer: "read completed",
-    async callTool(call) {
-      expect(call.turnId).toBe(nativeTurn());
-      nativeAssignment.value = { item: SECOND, seat: "reader" };
-      return callTool(call);
-    },
-    async onPrompt(session) {
-      const responses = session.extensionUiResponses.length;
-      emitToolRequest(session, "permission-changed-assignment", {
-        callId: "changed-assignment",
-        arguments: { read: "status" },
-      });
-      expect.soft(await expectToolResponse(session, responses)).toEqual({ cancelled: true });
-      nativeAssignment.value = undefined;
-    },
-  });
-  expect(calls).toHaveLength(beforeChange + 1);
-
-  // The launch role is pinned: switching role and assignment together after
-  // start or during a turn is refused by the original schema's role.
-  auto.value = true;
-  active.value = null;
-  source.role = "other";
-  assignments["turn-6"] = { item: FIRST, seat: "other" };
-  const beforeRolePrompt = pi.latestSession().prompts.length;
-  await expect(work.send(THREAD, "turn-6", "role switched", callTool)).rejects.toThrow(
-    "Protected role changed",
-  );
-  expect(pi.latestSession().prompts.length).toBe(beforeRolePrompt);
-  source.role = "reader";
-  assignments["turn-6"] = { item: FIRST, seat: "reader" };
-
-  const beforeRoleCalls = calls.length;
-  const switched = await driveTurn(work, pi, {
-    id: "turn-6",
-    prompt: "role switches during turn",
-    answer: "role refused answer",
-    callTool,
-    async onPrompt(session) {
-      const responses = session.extensionUiResponses.length;
-      source.role = "other";
-      assignments["turn-6"] = { item: FIRST, seat: "other" };
-      emitToolRequest(session, "permission-role-switch", {
-        callId: "role-switch",
-        arguments: { read: "host" },
-      });
-      expect(await expectToolResponse(session, responses)).toEqual({ cancelled: true });
-      source.role = "reader";
-      assignments["turn-6"] = { item: FIRST, seat: "reader" };
-    },
-  });
-  expect(switched.state).toBe("done");
-  expect(calls).toHaveLength(beforeRoleCalls);
-
-  // Untrusted role is refused before dispatch and during a turn.
-  active.value = null;
-  source.role = "untrusted";
-  await expect(work.send(THREAD, "turn-7", "role refused", callTool)).rejects.toThrow(
-    "Protected role refused",
-  );
-  source.role = "reader";
-  assignments["turn-7"] = { item: FIRST, seat: "reader" };
-  const beforeUntrustedPrompt = pi.latestSession().prompts.length;
-  const untrusted = await driveTurn(work, pi, {
-    id: "turn-7",
-    prompt: "role changes during turn",
-    answer: "role refused answer",
-    callTool,
-    async onPrompt(session) {
-      const beforeCalls = calls.length;
-      const responses = session.extensionUiResponses.length;
-      source.role = "untrusted";
-      emitToolRequest(session, "permission-untrusted-role", {
-        callId: "untrusted-role",
-        arguments: { read: "status" },
-      });
-      expect(await expectToolResponse(session, responses)).toEqual({ cancelled: true });
-      source.role = "reader";
-      expect(calls).toHaveLength(beforeCalls);
-    },
-  });
-  expect(untrusted.state).toBe("done");
-  expect(pi.latestSession().prompts.length).toBe(beforeUntrustedPrompt + 1);
-
-  // A late tool request after the turn ended is refused.
-  auto.value = false;
-  active.value = null;
-  const beforeEndedCalls = calls.length;
-  const endedResponses = pi.latestSession().extensionUiResponses.length;
-  emitToolRequest(pi.latestSession(), "permission-ended", {
-    callId: "ended-call",
-    arguments: { read: "status" },
-  });
-  expect(await expectToolResponse(pi.latestSession(), endedResponses)).toEqual({ cancelled: true });
-  expect(calls).toHaveLength(beforeEndedCalls);
-  expect(await transport.status("turn-1")).toMatchObject({
-    id: "turn-1",
-    state: "done",
-    answer: "first answer",
-  });
-});
-
-test("binds each delivery ID to one kind, prompt and item", async () => {
-  const { pi, active, auto, assignments, source, callTool, work } = await setup();
-  await work.start("attempt");
-  const first = await driveTurn(work, pi, {
-    id: "turn-1",
-    prompt: "wanted",
-    answer: "answer",
-    callTool,
-  });
-  expect(first).toMatchObject({ id: "turn-1", state: "done", answer: "answer" });
-  const prompts = pi.latestSession().prompts.length;
-
-  // A start ID cannot be reused as a send.
-  await expect(work.send(THREAD, "attempt", "other", callTool)).rejects.toThrow(
-    "Protected Pi receipt refused",
-  );
-  // A completed ID cannot take a different prompt or item.
-  await expect(work.send(THREAD, "turn-1", "changed", callTool)).rejects.toThrow(
-    "Protected Pi receipt refused",
-  );
-  assignments["turn-1"] = { item: SECOND, seat: "reader" };
-  await expect(work.send(THREAD, "turn-1", "wanted", callTool)).rejects.toThrow(
-    "Protected assignment changed",
-  );
-  assignments["turn-1"] = { item: FIRST, seat: "reader" };
-
-  // An identical replay returns the original result without another prompt.
-  const replay = await work.send(THREAD, "turn-1", "wanted", callTool);
-  expect(replay).toMatchObject({ id: "turn-1", state: "done", answer: "answer" });
-  expect(pi.latestSession().prompts.length).toBe(prompts);
-  expect(active.value).not.toBe("turn-1");
-  auto.value = false;
-  source.role = "reader";
-});
-
-test("withholds the first reply after reassignment following a permitted read", async () => {
-  const { cwd, pi, assignments, work, callTool } = await setup();
-  await work.start("attempt");
-  await expect(
-    driveTurn(work, pi, {
-      id: "turn-1",
-      prompt: "read the assigned item",
-      answer: "read evidence",
-      callTool,
-      async onPrompt(session) {
-        emitToolRequest(session, "request", {
-          callId: "call",
-          arguments: { read: "item", number: 1 },
-        });
-        expect(await expectToolResponse(session, 0)).toEqual({ value: "read evidence" });
-        assignments["turn-1"] = { item: SECOND, seat: "reader" };
-      },
-    }),
-  ).rejects.toThrow("Protected assignment changed");
-  await expect(work.status("turn-1")).rejects.toThrow("Protected assignment changed");
-  expect(readAttempts(cwd).at(-1)).not.toHaveProperty("result");
-
-  assignments["turn-1"] = { item: FIRST, seat: "reader" };
-  await expect(work.status("turn-1")).resolves.toEqual({
-    id: "turn-1",
-    holder: THREAD,
-    state: "done",
-    answer: "read evidence",
-  });
-  expect(pi.latestSession().prompts).toHaveLength(1);
-});
-
-test("withholds a reply when the assignment changes during receipt health", async () => {
-  const { pi, assignments, work, transport, callTool } = await setup();
-  await work.start("attempt");
-  const health = transport.health;
-  await expect(
-    driveTurn(work, pi, {
-      id: "turn-1",
-      prompt: "read the assigned item",
-      answer: "read evidence",
-      callTool,
-      async onPrompt() {
-        transport.health = async () => {
-          const current = await health();
-          assignments["turn-1"] = { item: SECOND, seat: "reader" };
-          return current;
-        };
-      },
-    }),
-  ).rejects.toThrow("Protected assignment changed");
-});
-
-test("withholds a reply when the assignment changes at the result write", async () => {
-  const { cwd, pi, source, work, callTool } = await setup();
-  await work.start("attempt");
-  const assignment = source.assignment;
-  source.assignment = (key) => {
-    const entry = readAttempts(cwd).at(-1);
-    return entry?.id === key && entry.result ? { item: SECOND, seat: "reader" } : assignment(key);
-  };
-  await expect(
-    driveTurn(work, pi, {
-      id: "turn-1",
-      prompt: "read the assigned item",
-      answer: "read evidence",
-      callTool,
-    }),
-  ).rejects.toThrow("Protected assignment changed");
-  await expect(work.status("turn-1")).rejects.toThrow("Protected assignment changed");
-
-  source.assignment = assignment;
-  await expect(work.status("turn-1")).resolves.toEqual({
-    id: "turn-1",
-    holder: THREAD,
-    state: "done",
-    answer: "read evidence",
-  });
-  expect(pi.latestSession().prompts).toHaveLength(1);
-});
-
-test.each(["dispatch health", "claim write"])(
-  "refuses to send when the assignment changes at %s",
-  async (boundary) => {
-    const { cwd, work, source, transport, assignments, callTool } = await setup();
-    await work.start("attempt");
-    if (boundary === "dispatch health") {
-      const health = transport.health;
-      transport.health = async () => {
-        const current = await health();
-        assignments["turn-1"] = { item: SECOND, seat: "reader" };
-        return current;
-      };
-    } else {
-      const assignment = source.assignment;
-      source.assignment = (key) =>
-        readAttempts(cwd).at(-1)?.id === key ? { item: SECOND, seat: "reader" } : assignment(key);
-    }
-    transport.turn = async () => {
-      throw new Error("unexpected turn dispatch");
-    };
-    await expect(work.send(THREAD, "turn-1", "assigned task", callTool)).rejects.toThrow(
-      "Protected assignment changed",
-    );
-    expect(readAttempts(cwd).map((entry) => entry.id)).toEqual(
-      boundary === "dispatch health" ? ["attempt"] : ["attempt", "turn-1"],
-    );
+    expect(reply.read).toBeUndefined();
   },
 );
 
-test("withholds the start receipt when the role changes during launch", async () => {
-  const { pi, source, work, transport } = await setup();
-  const start = transport.start;
-  transport.start = async (key, params) => {
-    const result = await start(key, params);
-    source.role = "other";
-    return result;
+test("refuses what the contract does not have, and starts nothing for it", async () => {
+  const { door, pi } = setup();
+  const attempt = randomUUID();
+  const ready = await ask(door, "start", startBody(attempt));
+  const delivery = randomUUID();
+  const refused = async (op: string, body: { id?: string } & object, seat = SEAT) => {
+    const id = body.id === undefined ? {} : { id: body.id };
+    expect(await ask(door, op, body, seat)).toEqual({ ok: false, ...id });
   };
-  await expect(work.start("attempt")).rejects.toThrow("Protected role changed");
-  await expect(work.status("attempt")).rejects.toThrow("Protected role changed");
 
-  source.role = "reader";
-  await expect(work.start("attempt")).resolves.toEqual({
-    id: "attempt",
-    holder: THREAD,
-    state: "done",
-  });
-  expect(pi.recordedLaunches).toHaveLength(1);
+  await refused("drop", { id: attempt });
+  await refused("health", { extra: true });
+  await refused("health", {}, "delta");
+  await refused("status", { id: randomUUID() }, "delta");
+  await refused("status", { id: attempt }, "bravo");
+  await refused("end", { id: attempt }, "bravo");
+  await refused("start", startBody(randomUUID()), "delta");
+  await refused("start", startBody(attempt, { extra: true }));
+  await refused("start", startBody(attempt, { brief: "Another brief." }));
+  await refused("start", startBody(attempt, { item: OTHER_ITEM }));
+  await refused("start", startBody(attempt), "bravo");
+  await refused("start", startBody(randomUUID(), { model: "other/model" }));
+  await refused("start", startBody(randomUUID(), { thinking: "high" }));
+  await refused("start", startBody(randomUUID(), { provider: "other" }));
+  await refused("start", startBody(randomUUID(), { sandbox: "danger-full-access" }));
+  await refused("start", startBody(attempt.toUpperCase()));
+  await refused("turn", turnBody(delivery, attempt, randomUUID()));
+  await refused("turn", turnBody(delivery, randomUUID(), ready.thread));
+  await refused("turn", turnBody(delivery, attempt, ready.thread, "x".repeat(8193)));
+  await refused("turn", turnBody(delivery, attempt, ready.thread), "bravo");
+  expect(pi.started).toHaveLength(0);
+
+  const body = turnBody(delivery, attempt, ready.thread);
+  expect((await ask(door, "turn", body)).state).toBe("running");
+  await refused("turn", turnBody(delivery, attempt, ready.thread, "Another question."));
+  await refused("turn", { ...body, item: OTHER_ITEM });
+  await refused("turn", turnBody(randomUUID(), attempt, ready.thread));
+  await refused("status", { id: delivery }, "bravo");
+  const live = await pi.prompted(WORDS);
+  finish(live, "Up.");
+  await settled(door, delivery);
+  expect(pi.started).toHaveLength(1);
 });
 
-test("rejects mismatched receipts, missing answers and concurrent duplicate sends", async () => {
-  const assignments = { wanted: { item: FIRST, seat: "reader" } };
-  const source = binding(assignments, () => null);
-  let turnReceipt: unknown = {};
-  let statusReceipt: unknown = undefined;
-  let onStatus = () => {};
-  let holder: string | null = null;
-  const stub: ProtectedPiTransport = {
-    async health() {
-      return {
-        provider: "pi",
-        profile: "direct",
-        model: "deepseek/deepseek-flash",
-        thinking: "low",
-        capacity: 1,
-        holder,
-        busy: false,
-      };
-    },
-    async status() {
-      onStatus();
-      return statusReceipt;
-    },
-    async start(key) {
-      holder = THREAD;
-      return { id: key, holder: THREAD, state: "done" };
-    },
-    async turn() {
-      return turnReceipt;
-    },
-  };
-  const stubWork = protectedPiWork(stub, {
-    source,
-    reads: READS,
-    directory: tempDirectory("protected-pi-work-"),
-  });
-  await stubWork.start("attempt");
-  turnReceipt = { id: "other", holder: THREAD, state: "done", answer: "wrong" };
-  await expect(stubWork.send(THREAD, "wanted", "wanted prompt", async () => "x")).rejects.toThrow(
-    "Protected Pi receipt refused",
-  );
-  statusReceipt = { id: "wanted", holder: THREAD, state: "done" };
-  await expect(stubWork.status("wanted")).rejects.toThrow("Protected Pi receipt refused");
-  statusReceipt = { id: "wanted", holder: THREAD, state: "running" };
-  await expect(stubWork.status("wanted")).resolves.toEqual({
-    id: "wanted",
-    holder: THREAD,
-    state: "running",
-  });
+test("a turn that a stopped daemon cut off has failed, stays so, and the next item starts", async () => {
+  const { door, open, pi } = setup();
+  pi.queueSessionSetup((live) => live.holdNextPrompt());
+  const cut = await begin(door);
+  await pi.prompted(WORDS);
 
-  statusReceipt = { id: "wanted", holder: THREAD, state: "done", answer: "read evidence" };
-  onStatus = () => {
-    assignments.wanted.item = SECOND;
-  };
-  await expect(stubWork.status("wanted")).rejects.toThrow("Protected assignment changed");
+  // The first door is left as it was, as after a kill.
+  const after = open();
+  const failed = { ...cut.running, state: "failed" };
+  expect(await ask(after, "status", { id: cut.delivery })).toEqual(failed);
+  expect(await ask(after, "turn", cut.body)).toEqual(failed);
+  expect(await ask(after, "status", { id: cut.attempt })).toEqual(cut.ready);
+  expect(await ask(after, "start", startBody(cut.attempt))).toEqual(cut.ready);
+  expect((await ask(after, "health")).busy).toBe(false);
+  expect(pi.started).toHaveLength(1);
 
-  // Concurrent identical sends must not overwrite the first running claim.
-  const concurrent = await setup();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
+  const next = await begin(after, { words: "The next item." });
+  finish(await pi.prompted("The next item."), "Done.");
+  expect((await settled(after, next.delivery)).answer).toBe("Done.");
+  expect(new Set([cut.ready.holder, cut.ready.thread, cut.ready.turn]).size).toBe(3);
+  expect([next.ready.holder, next.ready.thread, next.ready.turn]).not.toContain(cut.ready.turn);
+});
+
+test("end stops a turn that hangs, with its process, and status still answers", async () => {
+  const { door, open, pi } = setup();
+  pi.queueSessionSetup((live) => live.holdNextPrompt());
+  const hung = await begin(door);
+  const live = await pi.prompted(WORDS);
+  const ended = { ...hung.ready, state: "ended" };
+  expect(await ask(door, "end", { id: hung.attempt })).toEqual(ended);
+  expect(live.closeCalls).toBeGreaterThan(0);
+  expect((await ask(door, "health")).busy).toBe(false);
+  const failed = { ...hung.running, state: "failed" };
+  expect(await ask(door, "status", { id: hung.delivery })).toEqual(failed);
+  expect(await ask(open(), "status", { id: hung.delivery })).toEqual(failed);
+  // A call that comes after the end reads nothing.
+  expect(await callTool(live, { read: "host" }, "late")).toEqual({ cancelled: true });
+});
+
+test("end while Pi is still starting lets nothing reach it", async () => {
+  const { door, pi } = setup();
+  let release = () => {};
+  pi.startup = new Promise<void>((resolve) => (release = resolve));
+  const early = await begin(door);
+  await waitFor("Pi to be asked to start", () => pi.recordedLaunches.length === 1);
+  const ending = ask(door, "end", { id: early.attempt });
+  await waitFor("the end to be on disk", async () => {
+    return (await ask(door, "status", { id: early.attempt })).state === "ended";
   });
-  let entered = false;
-  const gated: ProtectedPiTransport = {
-    health: () => concurrent.transport.health(),
-    status: (key) => concurrent.transport.status(key),
-    start: (key, params) => concurrent.transport.start(key, params),
-    async turn(key, params, onTool) {
-      entered = true;
-      await gate;
-      return concurrent.transport.turn(key, params, onTool);
-    },
-  };
-  const work = protectedPiWork(gated, {
-    source: concurrent.source,
-    reads: READS,
-    directory: concurrent.cwd,
-  });
-  await work.start("attempt");
-  const pending = work
-    .send(THREAD, "turn-1", "same prompt", concurrent.callTool)
-    .catch((error) => error);
-  await waitFor("gated turn", () => entered);
-  await expect(work.send(THREAD, "turn-1", "same prompt", concurrent.callTool)).rejects.toThrow(
-    "Protected Pi busy",
-  );
   release();
-  const session = concurrent.pi.latestSession();
-  await waitFor("prompt", () => session.prompts.length === 1);
-  session.emit({
-    type: "message_update",
-    message: { role: "assistant", content: [] },
-    assistantMessageEvent: { type: "text_delta", delta: "done once" },
-  });
-  session.finishTurn({
-    role: "assistant",
-    content: [{ type: "text", text: "done once" }],
-    stopReason: "stop",
-  });
-  const result = await pending;
-  expect(result).toMatchObject({ id: "turn-1", state: "done", answer: "done once" });
-  expect(session.prompts).toHaveLength(1);
-  expect(await work.status("turn-1")).toMatchObject({
-    id: "turn-1",
-    state: "done",
-    answer: "done once",
-  });
+  expect((await ending).state).toBe("ended");
+  expect(pi.started[0]!.prompts).toHaveLength(0);
+  expect(pi.started[0]!.closeCalls).toBeGreaterThan(0);
 });
 
-test("recovers first turn, end, new turn, dropped reply and restart without replay", async () => {
-  const { cwd, pi, transport: provider, source, assignments, callTool } = await setup();
-  let drop = false;
-  const turns: string[] = [];
-  const transport: ProtectedPiTransport = {
-    health: () => provider.health(),
-    status: (key) => provider.status(key),
-    start: (key, params) => provider.start(key, params),
-    async turn(key, params, onTool) {
-      turns.push(key);
-      const result = await provider.turn(key, params, onTool);
-      if (drop) {
-        drop = false;
-        throw new Error("lost reply");
-      }
-      return result;
-    },
-  };
-  const work = protectedPiWork(transport, { source, reads: READS, directory: cwd });
-
-  await work.start("attempt");
-  const first = await driveTurn(work, pi, {
-    id: "turn-1",
-    prompt: "first task",
-    answer: "first answer",
-    callTool,
+test("end answers for an id that never started, and nothing of it runs later", async () => {
+  const { door, open, pi } = setup();
+  const attempt = randomUUID();
+  const ended = { ok: true, id: attempt, state: "ended" };
+  expect(await ask(door, "end", { id: attempt })).toEqual(ended);
+  const after = open();
+  expect(await ask(after, "start", startBody(attempt))).toEqual(ended);
+  expect(await ask(after, "status", { id: attempt })).toEqual(ended);
+  const delivery = randomUUID();
+  expect(await ask(after, "turn", turnBody(delivery, attempt, randomUUID()))).toEqual({
+    ok: true,
+    id: delivery,
+    state: "failed",
+    ...ROUTE,
   });
-  expect(first).toMatchObject({ id: "turn-1", state: "done", answer: "first answer" });
-
-  const second = await driveTurn(work, pi, {
-    id: "turn-2",
-    prompt: "second task",
-    answer: "second answer",
-    callTool,
-  });
-  expect(second).toMatchObject({ id: "turn-2", state: "done", answer: "second answer" });
-
-  drop = true;
-  await expect(
-    driveTurn(work, pi, {
-      id: "turn-3",
-      prompt: "third task",
-      answer: "third answer",
-      callTool,
-    }),
-  ).rejects.toThrow("lost reply");
-  const promptsAfterDrop = pi.latestSession().prompts.length;
-  expect(promptsAfterDrop).toBe(3);
-
-  const session = pi.latestSession();
-  await provider.close();
-  const freshTransport = createProtectedPiTransport({
-    logger,
-    cwd,
-    stateDirectory: cwd,
-    runtime: pi,
-  });
-  cleanups.push(() => freshTransport.close());
-  const emptyWork = protectedPiWork(freshTransport, {
-    source,
-    reads: READS,
-    directory: tempDirectory("protected-pi-empty-work-"),
-  });
-  await expect.soft(emptyWork.status("turn-3")).rejects.toThrow("Protected Pi receipt refused");
-
-  const freshWork = protectedPiWork(freshTransport, {
-    source,
-    reads: READS,
-    directory: cwd,
-  });
-  // Test recovery while the work journal still lacks the dropped reply.
-  assignments["turn-3"] = { item: SECOND, seat: "reader" };
-  await expect.soft(freshWork.status("turn-3")).rejects.toThrow("Protected assignment changed");
-  await expect(freshWork.send(THREAD, "turn-3", "third task", callTool)).rejects.toThrow(
-    "Protected assignment changed",
-  );
-  assignments["turn-3"] = { item: FIRST, seat: "reader" };
-  expect(await freshWork.status("turn-3")).toEqual({
-    id: "turn-3",
-    holder: THREAD,
-    state: "done",
-    answer: "third answer",
-  });
-  const replay = await freshWork.send(THREAD, "turn-3", "third task", callTool);
-  expect(replay).toMatchObject({ id: "turn-3", state: "done", answer: "third answer" });
-  expect(session.prompts).toHaveLength(promptsAfterDrop);
-  expect(turns.filter((turn) => turn === "turn-3")).toHaveLength(1);
-
-  // The ended session takes no new turn, and no unresolvable claim is left behind.
-  assignments["turn-4"] = { item: FIRST, seat: "reader" };
-  await expect(freshWork.send(THREAD, "turn-4", "fourth task", callTool)).rejects.toThrow(
-    "Protected Pi busy",
-  );
-  await expect(freshWork.status("turn-4")).rejects.toThrow("Protected Pi receipt refused");
-
-  assignments["turn-3"] = { item: SECOND, seat: "reader" };
-  await expect.soft(freshWork.status("turn-3")).rejects.toThrow("Protected assignment changed");
+  expect(pi.started).toHaveLength(0);
 });
 
-test("returns and recovers a protected CLI turn without a session file", async () => {
-  const cwd = tempDirectory("protected-pi-cli-");
-  const assignments = {
-    "turn-1": { item: FIRST, seat: "reader" },
-    "turn-2": { item: FIRST, seat: "reader" },
-    "turn-3": { item: FIRST, seat: "reader" },
-  };
-  const source = binding(assignments, () => null);
-  const prompts: string[] = [];
-  const answer = "completed answer";
-  // Like Pi, the stand-in names its own session. The host cannot know it before start.
-  const nativeThread = randomUUID();
-  const runtime = new PiCliRuntime({
+test("three seats work side by side, one turn each", async () => {
+  const { door, pi } = setup();
+  const seats = ["alpha", "bravo", "charlie"];
+  const turns = await Promise.all(
+    seats.map((seat) => begin(door, { seat, words: `Work of ${seat}.` })),
+  );
+  const processes = await Promise.all(seats.map((seat) => pi.prompted(`Work of ${seat}.`)));
+  for (const seat of seats) expect((await ask(door, "health", {}, seat)).busy).toBe(true);
+
+  const second = randomUUID();
+  const ready = await ask(door, "start", startBody(second));
+  const body = turnBody(randomUUID(), second, ready.thread);
+  expect(await ask(door, "turn", body)).toEqual({ ok: false, id: body.id });
+
+  seats.forEach((seat, index) => finish(processes[index]!, `Answer of ${seat}.`));
+  for (const [index, seat] of seats.entries()) {
+    const reply = await settled(door, turns[index]!.delivery, seat);
+    expect(reply.answer).toBe(`Answer of ${seat}.`);
+  }
+  expect(new Set(turns.map((one) => one.ready.turn)).size).toBe(3);
+});
+
+test.skipIf(process.platform === "win32")(
+  "a message that cannot be written down is not delivered",
+  async () => {
+    const { door, pi, journal } = setup();
+    const attempt = randomUUID();
+    const ready = await ask(door, "start", startBody(attempt));
+    const body = turnBody(randomUUID(), attempt, ready.thread);
+    chmodSync(journal, 0o500);
+    cleanups.push(() => chmodSync(journal, 0o700));
+    expect(await ask(door, "turn", body)).toEqual({ ok: false, id: body.id });
+    expect(pi.started).toHaveLength(0);
+    chmodSync(journal, 0o700);
+    expect((await ask(door, "turn", body)).state).toBe("running");
+    finish(await pi.prompted(WORDS), "Up.");
+    expect((await settled(door, body.id)).state).toBe("done");
+  },
+);
+
+// Real CLI runtime over a stand-in for the Pi program, which answers by what it is asked.
+function standInPi(prompts: string[]): PiRuntime {
+  return new PiCliRuntime({
     logger,
-    requestTimeoutMs: 1000,
-    spawnProcess(launch) {
-      expect(launch.argv).toContain("--no-session");
+    requestTimeoutMs: 5000,
+    spawnProcess() {
       const stdin = new PassThrough();
       const stdout = new PassThrough();
       const requests = createInterface({ input: stdin });
@@ -1088,7 +545,7 @@ test("returns and recovers a protected CLI turn without a session file", async (
         stdin,
         stdout,
         stderr: new PassThrough(),
-        exitCode: null,
+        exitCode: null as number | null,
         signalCode: null,
         kill(signal: NodeJS.Signals) {
           requests.close();
@@ -1099,34 +556,32 @@ test("returns and recovers a protected CLI turn without a session file", async (
       const emit = (event: unknown) => stdout.write(JSON.stringify(event) + "\n");
       requests.on("line", (line) => {
         const command = JSON.parse(line) as { id: string; type: string; message: string };
+        const state = { model: MODEL, thinkingLevel: "low", messageCount: 0 };
         emit({
           id: command.id,
           type: "response",
           command: command.type,
           success: true,
-          data:
-            command.type === "get_state"
-              ? { sessionId: nativeThread, model: DEEPSEEK, thinkingLevel: "low", messageCount: 0 }
-              : {},
+          data: command.type === "get_state" ? { ...state, sessionId: randomUUID() } : {},
         });
         if (command.type !== "prompt") return;
         prompts.push(command.message);
-        const text = prompts.length === 1 ? answer : "partial text";
+        if (command.message === "die") {
+          child.exitCode = 1;
+          queueMicrotask(() => child.emit("exit", 1, null));
+          return;
+        }
+        const text = command.message === "long" ? "x".repeat(8193) : `Answer: ${command.message}`;
         const message = {
           role: "assistant",
           content: [{ type: "text", text }],
-          stopReason: prompts.length === 2 ? "aborted" : "stop",
+          stopReason: command.message === "aborted" ? "aborted" : "stop",
         };
         emit({ type: "agent_start" });
         emit({ type: "turn_start" });
         emit({
-          type: "message_update",
-          message,
-          assistantMessageEvent: { type: "text_delta", delta: text },
-        });
-        emit({
           type: "agent_end",
-          messages: prompts.length === 3 ? [] : [message],
+          messages: command.message === "silent" ? [] : [message],
           willRetry: false,
         });
         emit({ type: "agent_settled" });
@@ -1134,121 +589,60 @@ test("returns and recovers a protected CLI turn without a session file", async (
       return child as unknown as ChildProcessWithoutNullStreams;
     },
   });
-  const transport = createProtectedPiTransport({ logger, cwd, runtime });
-  cleanups.push(() => transport.close());
-  const options = { source, reads: READS, directory: cwd };
-  const work = protectedPiWork(transport, options);
-  const callTool = async () => {
-    throw new Error("Unexpected tool call");
-  };
+}
 
-  await expect(work.start("attempt")).resolves.toMatchObject({ holder: nativeThread });
-  const done = { id: "turn-1", holder: nativeThread, state: "done", answer };
-  expect(await work.send(nativeThread, "turn-1", "first task", callTool)).toEqual(done);
-  expect(await work.send(nativeThread, "turn-2", "aborted task", callTool)).toEqual({
-    id: "turn-2",
-    holder: nativeThread,
-    state: "failed",
+test("a turn without a whole answer of its own has failed", async () => {
+  const prompts: string[] = [];
+  const { door, open } = setup(standInPi(prompts));
+  const outcomes: Record<string, unknown> = {};
+  const deliveries: Record<string, string> = {};
+  for (const words of ["fine", "aborted", "silent", "long", "die"]) {
+    const { delivery } = await begin(door, { words });
+    outcomes[words] = (await settled(door, delivery)).state;
+    deliveries[words] = delivery;
+  }
+  expect(outcomes).toEqual({
+    fine: "done",
+    aborted: "failed",
+    silent: "failed",
+    long: "failed",
+    die: "failed",
   });
-  expect(await work.send(nativeThread, "turn-3", "ambiguous task", callTool)).toEqual({
-    id: "turn-3",
-    holder: nativeThread,
-    state: "failed",
-  });
-  await transport.close();
-
-  const reopened = createProtectedPiTransport({ logger, cwd, runtime });
-  cleanups.push(() => reopened.close());
-  const restarted = protectedPiWork(reopened, options);
-  expect(await restarted.status("turn-1")).toEqual(done);
-  expect(await restarted.send(nativeThread, "turn-1", "first task", callTool)).toEqual(done);
-  expect(prompts).toEqual(["first task", "aborted task", "ambiguous task"]);
+  expect((await ask(open(), "status", { id: deliveries.fine! })).answer).toBe("Answer: fine");
+  expect(prompts).toEqual(["fine", "aborted", "silent", "long", "die"]);
 });
 
-test("reports an aborted or interrupted turn without an answer", async () => {
-  const { work, pi, callTool } = await setup();
-  await work.start("attempt");
-  // An aborted terminal response is failure, never success on partial text.
-  const aborted = await driveTurn(work, pi, {
-    id: "turn-4",
-    prompt: "aborted task",
-    answer: "partial answer",
-    aborted: true,
-    callTool,
-  });
-  expect(aborted).toEqual({ id: "turn-4", holder: THREAD, state: "failed" });
-  expect(await work.status("turn-4")).toEqual({
-    id: "turn-4",
-    holder: THREAD,
-    state: "failed",
-  });
-
-  // While a turn is unresolved its receipt is running, not success; a
-  // provider failure records failed with no answer.
-  const session = pi.latestSession();
-  session.holdNextPrompt();
-  const ambiguous = work.send(THREAD, "turn-5", "fifth task", callTool).catch((error) => error);
-  await waitFor("held prompt", () => session.prompts.length === 2);
-  expect(await work.status("turn-5")).toEqual({
-    id: "turn-5",
-    holder: THREAD,
-    state: "running",
-  });
-  await session.failHeldPrompt(new Error("provider lost"));
-  expect(await ambiguous).toBeInstanceOf(Error);
-  expect(await work.status("turn-5")).toEqual({
-    id: "turn-5",
-    holder: THREAD,
-    state: "failed",
-  });
+test("a turn on another model than the direct one sends nothing", async () => {
+  const { door, pi } = setup();
+  pi.model = { provider: "other", id: "model", reasoning: true };
+  const { delivery } = await begin(door);
+  expect((await settled(door, delivery)).state).toBe("failed");
+  expect(pi.started[0]!.prompts).toHaveLength(0);
 });
 
-test.each(["conversation.json", "protected-pi-provider.json"])(
-  "refuses dispatch and later status after a failed write to %s",
-  async (file) => {
-    const { cwd, work, pi, callTool } = await setup();
-    await work.start("attempt");
-    mkdirSync(join(cwd, file + ".new"));
-    await expect(work.send(THREAD, "turn-1", "first task", callTool)).rejects.toThrow("EEXIST");
-    await expect(work.status("turn-1")).rejects.toThrow("EEXIST");
-    expect(pi.latestSession().prompts).toHaveLength(0);
-  },
-);
+async function post(port: number, authorization: string | null, request: object) {
+  return fetch(`http://127.0.0.1:${port}/api/protected-pi`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(authorization === null ? {} : { authorization }),
+    },
+    body: JSON.stringify({ request, env: {} }),
+  });
+}
 
-test("isolates a fresh session per assigned item", async () => {
-  const assignments = {
-    "turn-1": { item: FIRST, seat: "reader" },
-    "turn-2": { item: SECOND, seat: "reader" },
-  };
-  const first = await setup({ assignments });
-  await first.work.start("attempt");
-  const one = await driveTurn(first.work, first.pi, {
-    id: "turn-1",
-    prompt: "first item",
-    answer: "first item answer",
-    callTool: first.callTool,
-  });
-  expect(one.state).toBe("done");
-  const prompts = first.pi.latestSession().prompts.length;
-  await expect(first.work.send(THREAD, "turn-2", "second item", first.callTool)).rejects.toThrow(
-    "Protected session assignment refused",
-  );
-  expect(first.pi.latestSession().prompts.length).toBe(prompts);
+test("the daemon has the door only with the setting, and only for its local credential", async () => {
+  const { commands } = standIns();
+  const health = { op: "health", seat: SEAT };
+  const without = await createTestPaseoDaemon();
+  cleanups.push(() => without.close());
+  const bearer = (home: string) => `Bearer ${readLocalCredential(home)}`;
+  expect((await post(without.port, bearer(without.paseoHome), health)).status).toBe(404);
 
-  // A fresh session for the second item is isolated and serves only that item.
-  const second = await setup({ assignments });
-  await second.work.start("attempt");
-  const two = await driveTurn(second.work, second.pi, {
-    id: "turn-2",
-    prompt: "second item",
-    answer: "second item answer",
-    callTool: second.callTool,
-  });
-  expect(two).toMatchObject({
-    id: "turn-2",
-    holder: THREAD,
-    state: "done",
-    answer: "second item answer",
-  });
-  expect(second.pi.latestSession().prompts).toHaveLength(1);
+  const daemon = await createTestPaseoDaemon({ protectedPi: commands });
+  cleanups.push(() => daemon.close());
+  expect((await post(daemon.port, null, health)).status).toBe(401);
+  expect((await post(daemon.port, bearer(without.paseoHome), health)).status).toBe(401);
+  const reply = await post(daemon.port, bearer(daemon.paseoHome), health);
+  expect(await reply.json()).toMatchObject({ ok: true, busy: false, ...ROUTE });
 });

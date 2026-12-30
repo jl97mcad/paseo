@@ -230,6 +230,7 @@ import {
   type DaemonAuthConfig,
 } from "./auth.js";
 import { deleteLocalCredential, writeLocalCredential } from "./local-credential.js";
+import { serveProtectedPiDoor, type ProtectedPiCommands } from "./ci-keeper/pi-door.js";
 import { createWebUiMiddleware } from "./web-ui.js";
 import { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { createGitMutationService } from "./session/git-mutation/git-mutation-service.js";
@@ -471,6 +472,8 @@ export interface PaseoDaemonConfig {
   dictationFinalTimeoutMs?: number;
   downloadTokenTtlMs?: number;
   agentProviderSettings?: AgentProviderRuntimeSettingsMap;
+  /** Set, the daemon serves protected Pi turns to a runner of the same login. */
+  protectedPi?: ProtectedPiCommands;
   idleRuntimeCleanup?: boolean;
   resumeOnStartup?: boolean;
   resumePrompt?: string;
@@ -855,6 +858,15 @@ export async function createPaseoDaemon(
 
   let localCredential: string | null = null;
   const daemonAuth = { ...config.auth, localCredential: () => localCredential };
+  // Before daemon sign-in: it takes this run's local credential and nothing else.
+  const protectedPiDoor = serveProtectedPiDoor({
+    app,
+    commands: config.protectedPi,
+    logger,
+    paseoHome: config.paseoHome,
+    providerSettings: config.agentProviderSettings,
+    current: () => localCredential,
+  });
   app.use(
     createRequireBearerMiddleware(daemonAuth, (context) => {
       logger.warn(context, "Rejected HTTP request with invalid daemon password");
@@ -2023,6 +2035,7 @@ export async function createPaseoDaemon(
     await wsServer?.agentMessages.close();
     agentManager.prepareForShutdown();
     await restartRecovery.captureRunningAgents();
+    await protectedPiDoor.close();
     await closeAllAgents(logger, agentManager);
     await withTimeout({
       promise: pluginRuntime.drainEvents(),
