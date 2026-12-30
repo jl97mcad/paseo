@@ -95,6 +95,8 @@ primitives:
   from readable files in a fresh adapter.
 - Device pairing, revocation and TLS termination owned by the enclosing
   protected endpoint.
+- A time limit on a turn. The adapter sets none, so a model that never answers
+  leaves the turn `running` until the provider stops.
 
 Run the stand-in tests with:
 
