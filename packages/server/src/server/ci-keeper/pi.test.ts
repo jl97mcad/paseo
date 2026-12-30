@@ -1,11 +1,17 @@
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import pino from "pino";
 import { afterEach, expect, test } from "vitest";
 
 import { PiRpcAgentClient } from "../agent/providers/pi/agent.js";
+import { PiCliRuntime } from "../agent/providers/pi/cli-runtime.js";
 import { FakePi, type FakePiSession } from "../agent/providers/pi/test-utils/fake-pi.js";
 import { buildProviderRegistry } from "../agent/provider-registry.js";
 import {
@@ -96,7 +102,6 @@ function binding(
   role: { value: string | null } = { value: "reader" },
 ): ProtectedPiSource & { role: string | null } {
   return {
-    thread: THREAD,
     get role() {
       return role.value;
     },
@@ -253,7 +258,7 @@ async function driveTurn(
   session.finishTurn({
     role: "assistant",
     content: [{ type: "text", text: input.answer }],
-    ...(input.aborted ? { stopReason: "aborted" } : {}),
+    stopReason: input.aborted ? "aborted" : "stop",
   });
   return await pending;
 }
@@ -948,6 +953,7 @@ test("rejects mismatched receipts, missing answers and concurrent duplicate send
   session.finishTurn({
     role: "assistant",
     content: [{ type: "text", text: "done once" }],
+    stopReason: "stop",
   });
   const result = await pending;
   expect(result).toMatchObject({ id: "turn-1", state: "done", answer: "done once" });
@@ -1047,8 +1053,116 @@ test("recovers first turn, end, new turn, dropped reply and restart without repl
   expect(session.prompts).toHaveLength(promptsAfterDrop);
   expect(turns.filter((turn) => turn === "turn-3")).toHaveLength(1);
 
+  // The ended session takes no new turn, and no unresolvable claim is left behind.
+  assignments["turn-4"] = { item: FIRST, seat: "reader" };
+  await expect(freshWork.send(THREAD, "turn-4", "fourth task", callTool)).rejects.toThrow(
+    "Protected Pi busy",
+  );
+  await expect(freshWork.status("turn-4")).rejects.toThrow("Protected Pi receipt refused");
+
   assignments["turn-3"] = { item: SECOND, seat: "reader" };
   await expect.soft(freshWork.status("turn-3")).rejects.toThrow("Protected assignment changed");
+});
+
+test("returns and recovers a protected CLI turn without a session file", async () => {
+  const cwd = tempDirectory("protected-pi-cli-");
+  const assignments = {
+    "turn-1": { item: FIRST, seat: "reader" },
+    "turn-2": { item: FIRST, seat: "reader" },
+    "turn-3": { item: FIRST, seat: "reader" },
+  };
+  const source = binding(assignments, () => null);
+  const prompts: string[] = [];
+  const answer = "completed answer";
+  // Like Pi, the stand-in names its own session. The host cannot know it before start.
+  const nativeThread = randomUUID();
+  const runtime = new PiCliRuntime({
+    logger,
+    requestTimeoutMs: 1000,
+    spawnProcess(launch) {
+      expect(launch.argv).toContain("--no-session");
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const requests = createInterface({ input: stdin });
+      const child = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr: new PassThrough(),
+        exitCode: null,
+        signalCode: null,
+        kill(signal: NodeJS.Signals) {
+          requests.close();
+          queueMicrotask(() => child.emit("exit", null, signal));
+          return true;
+        },
+      });
+      const emit = (event: unknown) => stdout.write(JSON.stringify(event) + "\n");
+      requests.on("line", (line) => {
+        const command = JSON.parse(line) as { id: string; type: string; message: string };
+        emit({
+          id: command.id,
+          type: "response",
+          command: command.type,
+          success: true,
+          data:
+            command.type === "get_state"
+              ? { sessionId: nativeThread, model: DEEPSEEK, thinkingLevel: "low", messageCount: 0 }
+              : {},
+        });
+        if (command.type !== "prompt") return;
+        prompts.push(command.message);
+        const text = prompts.length === 1 ? answer : "partial text";
+        const message = {
+          role: "assistant",
+          content: [{ type: "text", text }],
+          stopReason: prompts.length === 2 ? "aborted" : "stop",
+        };
+        emit({ type: "agent_start" });
+        emit({ type: "turn_start" });
+        emit({
+          type: "message_update",
+          message,
+          assistantMessageEvent: { type: "text_delta", delta: text },
+        });
+        emit({
+          type: "agent_end",
+          messages: prompts.length === 3 ? [] : [message],
+          willRetry: false,
+        });
+        emit({ type: "agent_settled" });
+      });
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+  });
+  const transport = createProtectedPiTransport({ logger, cwd, runtime });
+  cleanups.push(() => transport.close());
+  const options = { source, reads: READS, directory: cwd };
+  const work = protectedPiWork(transport, options);
+  const callTool = async () => {
+    throw new Error("Unexpected tool call");
+  };
+
+  await expect(work.start("attempt")).resolves.toMatchObject({ holder: nativeThread });
+  const done = { id: "turn-1", holder: nativeThread, state: "done", answer };
+  expect(await work.send(nativeThread, "turn-1", "first task", callTool)).toEqual(done);
+  expect(await work.send(nativeThread, "turn-2", "aborted task", callTool)).toEqual({
+    id: "turn-2",
+    holder: nativeThread,
+    state: "failed",
+  });
+  expect(await work.send(nativeThread, "turn-3", "ambiguous task", callTool)).toEqual({
+    id: "turn-3",
+    holder: nativeThread,
+    state: "failed",
+  });
+  await transport.close();
+
+  const reopened = createProtectedPiTransport({ logger, cwd, runtime });
+  cleanups.push(() => reopened.close());
+  const restarted = protectedPiWork(reopened, options);
+  expect(await restarted.status("turn-1")).toEqual(done);
+  expect(await restarted.send(nativeThread, "turn-1", "first task", callTool)).toEqual(done);
+  expect(prompts).toEqual(["first task", "aborted task", "ambiguous task"]);
 });
 
 test("reports an aborted or interrupted turn without an answer", async () => {

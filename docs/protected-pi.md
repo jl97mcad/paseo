@@ -22,8 +22,10 @@ Ordinary daemon agent launch, provider discovery and other chats are not used.
 
 ## Host binding and tools
 
-The trusted host supplies `thread`, `role`, `active()` and
-`assignment(turn)`. The launch role is pinned from `start`: changing the source
+The trusted host supplies `role`, `active()` and `assignment(turn)`. Pi names
+the native thread when it starts, so no one can supply it beforehand. The start
+receipt in `conversation.json` pins it, and the host reads its pinned thread
+there. The launch role is pinned from `start`: changing the source
 role, even together with the assignment, is refused. Resolve the delivery ID
 before dispatch and the native turn ID before and after each read. Both must
 resolve to the same register item and seat. Before a tool call the
@@ -62,12 +64,16 @@ receipt only while the original journal claim still matches the host's
 current binding.
 
 The transport records `running` before dispatch and `done` or `failed` after
-it. A `done` receipt must carry an answer; a failed, mismatched, missing-ID or
-answerless receipt is refused. An aborted terminal provider response is failed
-with no answer, never success on partial text. Concurrent identical sends
+it. A `done` receipt takes its answer from the current run's terminal assistant
+message after a normal stop. Session files stay disabled. Aborted or ambiguous
+completion yields a failed receipt without an answer. A mismatched, missing-ID
+or answerless success receipt is refused. Concurrent identical sends
 cannot overwrite the first running claim. A `running` or failed receipt is not
 success. An identical replay of a completed delivery returns the original
 receipt without another prompt; a changed prompt or item is refused.
+
+A restart ends the conversation. The reopened provider returns stored receipts and reports itself
+busy, so a new turn is refused before it is claimed. New work needs a new conversation.
 
 ## What still needs live verification
 

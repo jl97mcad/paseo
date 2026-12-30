@@ -9,7 +9,11 @@ import {
   type AgentStreamEvent,
 } from "../agent/agent-sdk-types.js";
 import { resolveRequiredProviderModel } from "../agent/mcp-shared.js";
-import { PiRpcAgentClient, type PiRpcAgentSession } from "../agent/providers/pi/agent.js";
+import {
+  isPiAgentSessionEvent,
+  PiRpcAgentClient,
+  type PiRpcAgentSession,
+} from "../agent/providers/pi/agent.js";
 import { PiCliRuntime } from "../agent/providers/pi/cli-runtime.js";
 import {
   buildPiLaunch,
@@ -415,20 +419,6 @@ function permissionAllowed(
   return current.nativeTurnId === undefined || current.nativeTurnId === event.turnId;
 }
 
-async function protectedPiAborted(
-  rawSession: PiRuntimeSession | undefined,
-  failed: boolean,
-  finalText: string,
-): Promise<boolean> {
-  if (failed || !finalText.trim()) return true;
-  if (!rawSession) return true;
-  const history = await rawSession.getHistory();
-  const last = history.messages.findLast((message) => message.role === "assistant");
-  if (!last || last.errorMessage?.trim()) return true;
-  const stopReason = last.stopReason?.toLowerCase();
-  return stopReason === "aborted" || stopReason === "error";
-}
-
 function replayProtectedTurn(
   records: Map<string, StoredPiRecord>,
   key: string,
@@ -546,7 +536,8 @@ export function createProtectedPiTransport(
         thinking: DIRECT_THINKING,
         capacity: 1,
         holder: start?.holder ?? null,
-        busy: [...records.values()].some((record) => record.state === "running"),
+        // With session files off, a reopened provider serves stored receipts and takes no new turn.
+        busy: start !== undefined,
       };
     }
     verifyLoadedProtectedPi(await session.getRuntimeInfo());
@@ -702,7 +693,7 @@ export function createProtectedPiTransport(
       const replay = replayProtectedTurn(records, parsed, request, promptText);
       if (replay) return replay;
       const activeSession = requireSession();
-      if (active || request.threadId !== activeSession.id) {
+      if (active || !rawSession || request.threadId !== activeSession.id) {
         throw new Error("Protected Pi unavailable");
       }
       if ([...records.values()].some((record) => record.state === "running")) {
@@ -728,25 +719,37 @@ export function createProtectedPiTransport(
       try {
         await persist();
         verifyLoadedProtectedPi(await activeSession.getRuntimeInfo());
-        const result = await activeSession.run(promptText, { clientMessageId: parsed });
+        let answer: string | undefined;
+        // Protected Pi has no session file. Read only this run's terminal reply.
+        const stopReading = rawSession.onEvent((event) => {
+          if (!isPiAgentSessionEvent(event) || event.type !== "agent_end") return;
+          const last = event.messages?.at(-1);
+          answer =
+            !event.willRetry &&
+            last?.role === "assistant" &&
+            last.stopReason === "stop" &&
+            !last.errorMessage?.trim()
+              ? last.content
+                  .flatMap((part) => (part.type === "text" ? [part.text] : []))
+                  .join("")
+                  .trim()
+              : undefined;
+        });
+        try {
+          await activeSession.run(promptText, { clientMessageId: parsed });
+        } finally {
+          stopReading();
+        }
         if (active !== current) throw new Error("Protected Pi unavailable");
         active = undefined;
         verifyLoadedProtectedPi(await activeSession.getRuntimeInfo());
-        const aborted = await protectedPiAborted(rawSession, current.failed, result.finalText);
-        if (aborted) {
-          const failed: StoredPiRecord = { ...record, state: "failed" };
-          records.set(parsed, failed);
-          await persist();
-          return receiptFromRecord(failed);
-        }
-        const done: StoredPiRecord = {
-          ...record,
-          state: "done",
-          answer: text.parse(result.finalText.trim()),
-        };
-        records.set(parsed, done);
+        const completed: StoredPiRecord =
+          !current.failed && answer
+            ? { ...record, state: "done", answer: text.parse(answer) }
+            : { ...record, state: "failed" };
+        records.set(parsed, completed);
         await persist();
-        return receiptFromRecord(done);
+        return receiptFromRecord(completed);
       } catch (error) {
         if (active === current) active = undefined;
         if (records.get(parsed)?.state === "running") {
@@ -772,7 +775,6 @@ export function createProtectedPiTransport(
 }
 
 export interface ProtectedPiSource {
-  thread: string;
   role: string | null;
   active(): string | null;
   assignment(turn: string): unknown;
@@ -900,10 +902,10 @@ function validProtectedPiRowResult(
   index: number,
   row: AttemptRecord,
   count: number,
-  boundThread: string,
+  thread: string | undefined,
 ): boolean {
   if (row.result && row.result.id !== row.id) return false;
-  if (row.result && row.result.holder !== boundThread) return false;
+  if (row.result && row.result.holder !== thread) return false;
   return !(index < count - 1 && (!row.result || row.result.state === "running"));
 }
 
@@ -915,17 +917,15 @@ function validProtectedPiSessionBinding(
   return firstSend.item === row.item && firstSend.seat === row.seat && firstSend.role === row.role;
 }
 
-function validateProtectedPiHistory(
-  loaded: z.infer<typeof workJournal>,
-  boundThread: string,
-): AttemptRecord[] {
+function validateProtectedPiHistory(loaded: z.infer<typeof workJournal>): AttemptRecord[] {
+  const thread = loaded.attempts[0]?.result?.holder;
   const seen = new Set<string>();
   let firstSend: AttemptRecord | undefined;
   for (const [index, row] of loaded.attempts.entries()) {
     if (
       seen.has(row.id) ||
       !validProtectedPiRowShape(index, row, loaded.attempts.length) ||
-      !validProtectedPiRowResult(index, row, loaded.attempts.length, boundThread) ||
+      !validProtectedPiRowResult(index, row, loaded.attempts.length, thread) ||
       !validProtectedPiSessionBinding(row, firstSend)
     ) {
       throw new Error("Invalid protected Pi history");
@@ -942,7 +942,6 @@ export function protectedPiWork(
 ): ProtectedPiWork {
   const route = protectedPiRoute(options.selection);
   const { source, reads } = options;
-  const boundThread = id.parse(source.thread);
   const journalPath = join(options.directory, "conversation.json");
   let attempts: AttemptRecord[] = [];
   let launchRole: string | undefined;
@@ -955,7 +954,7 @@ export function protectedPiWork(
     journalLoading ??= (async () => {
       try {
         const loaded = workJournal.parse(JSON.parse(await readFile(journalPath, "utf8")));
-        attempts = validateProtectedPiHistory(loaded, boundThread);
+        attempts = validateProtectedPiHistory(loaded);
         launchRole = attempts.find((row) => row.kind === "start")?.role;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -972,7 +971,11 @@ export function protectedPiWork(
 
   let dispatching = false;
 
-  const live = async (expectedHolder?: string | null): Promise<ProtectedPiLive> => {
+  // Pi names the native thread when it starts, so the start receipt pins it.
+  // The host reads its own pinned thread from this journal.
+  const pinnedThread = () => attempts[0]?.result?.holder;
+
+  const live = async (holder = pinnedThread() ?? null): Promise<ProtectedPiLive> => {
     const current = protectedPiLive.parse(await transport.health());
     if (
       current.provider !== route.provider ||
@@ -980,8 +983,7 @@ export function protectedPiWork(
       current.model !== route.model ||
       current.thinking !== route.thinking ||
       current.capacity !== 1 ||
-      (current.holder !== null && current.holder !== boundThread) ||
-      (expectedHolder !== undefined && current.holder !== expectedHolder)
+      current.holder !== holder
     ) {
       throw new Error("Protected Pi live route refused");
     }
@@ -1017,9 +1019,10 @@ export function protectedPiWork(
   ): Promise<ProtectedPiReceipt> => {
     const result = protectedPiReceipt.parse(raw);
     const hasAnswer = result.answer !== undefined;
+    const thread = pinnedThread();
     if (
       result.id !== attempt.id ||
-      result.holder !== boundThread ||
+      (thread !== undefined && result.holder !== thread) ||
       (attempt.kind === "start" && (result.state !== "done" || hasAnswer)) ||
       (attempt.kind === "send" &&
         ((result.state === "running" && hasAnswer) ||
@@ -1108,7 +1111,7 @@ export function protectedPiWork(
       await loadJournal();
       const delivery = id.parse(key);
       const thread = id.parse(holder);
-      if (thread !== boundThread) throw new Error("Protected thread refused");
+      if (thread !== pinnedThread()) throw new Error("Protected thread refused");
       const promptText = text.parse(prompt);
       if (!launchRole) throw new Error("Protected Pi launch role missing");
       const role = launchRole;
@@ -1160,7 +1163,7 @@ export function protectedPiWork(
           async (raw) => {
             const call = toolCall.parse(raw);
             if (
-              call.threadId !== boundThread ||
+              call.threadId !== thread ||
               call.tool !== COMPANY_TOOL ||
               source.active() !== call.turnId ||
               used.has(call.callId) ||
