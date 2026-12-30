@@ -12,5 +12,11 @@ import { renderRootComponent } from "expo-router/build/renderRootComponent";
 import { startWatchdog } from "./src/watchdog";
 import { RootApp } from "./src/root-app";
 
-startWatchdog();
-renderRootComponent(RootApp);
+if (process.env.EXPO_PUBLIC_CI_KEEPER_ORIGIN) {
+  const { KeeperApp } =
+    require("./src/ci-keeper.native") as typeof import("./src/ci-keeper.native");
+  renderRootComponent(KeeperApp);
+} else {
+  startWatchdog();
+  renderRootComponent(RootApp);
+}
