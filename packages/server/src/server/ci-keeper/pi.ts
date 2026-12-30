@@ -17,13 +17,15 @@ export const PROTECTED_PI_ROUTE = {
   thinking: "low",
 } as const;
 export const PROTECTED_PI_PROFILE = "direct";
+/** The most characters of a message to the seat, and of its answer. */
+export const PROTECTED_PI_MESSAGE_LIMIT = 8192;
 export const PROTECTED_PI_TOOL = "source";
 export const PROTECTED_PI_TOOL_PREFIX = "PASEO_PROTECTED_TOOL ";
 
 /** Said after the seat's brief, which may ask for tools that this turn does not have. */
 const ONE_TOOL = [
   `Your only tool is ${PROTECTED_PI_TOOL}, which reads. You have no shell, no files and no other tool, whatever the text above says.`,
-  "Your last message is the answer that the asker gets, at most 8192 characters.",
+  `Your last message is the answer that the asker gets, at most ${PROTECTED_PI_MESSAGE_LIMIT} characters.`,
   "Say plainly what you could not read.",
 ].join(" ");
 

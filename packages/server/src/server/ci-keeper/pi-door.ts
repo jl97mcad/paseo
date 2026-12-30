@@ -13,10 +13,20 @@ import { terminateWithTreeKill } from "../../utils/tree-kill.js";
 import { PiCliRuntime } from "../agent/providers/pi/cli-runtime.js";
 import type { PiRuntime } from "../agent/providers/pi/runtime.js";
 import type { AgentProviderRuntimeSettingsMap } from "../agent/provider-launch-config.js";
+import { extractHttpBearerToken } from "../auth.js";
 import { matchesLocalCredential } from "../local-credential.js";
-import { PROTECTED_PI_PROFILE, PROTECTED_PI_ROUTE, runProtectedPiTurn } from "./pi.js";
+import {
+  PROTECTED_PI_HTTP_PATH,
+  PROTECTED_PI_REQUEST_BYTES,
+  PROTECTED_PI_RUNNER_VARIABLES,
+} from "./pi-wire.js";
+import {
+  PROTECTED_PI_MESSAGE_LIMIT,
+  PROTECTED_PI_PROFILE,
+  PROTECTED_PI_ROUTE,
+  runProtectedPiTurn,
+} from "./pi.js";
 
-const MESSAGE_LIMIT = 8192;
 const COMMAND_REPLY_BYTES = 262_144;
 const READER_TIMEOUT_MS = 100_000;
 const ASSIGNMENT_TIMEOUT_MS = 20_000;
@@ -28,7 +38,7 @@ const seat = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
 const words = z
   .string()
   .min(1)
-  .refine((value) => [...value].length <= MESSAGE_LIMIT);
+  .refine((value) => [...value].length <= PROTECTED_PI_MESSAGE_LIMIT);
 
 const doorRequest = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("health"), seat }),
@@ -61,13 +71,7 @@ type DoorRequest = z.infer<typeof doorRequest>;
 type StartRequest = Extract<DoorRequest, { op: "start" }>;
 type TurnRequest = Extract<DoorRequest, { op: "turn" }>;
 
-/** What `runner assignment` needs to read the register that the request came from. */
-const runnerEnvironment = z.strictObject({
-  RUNNER_CONFIG: z.string().optional(),
-  RUNNER_SETTINGS: z.string().optional(),
-  RUNNER_HOME: z.string().optional(),
-  RUNNER_MACHINE: z.string().optional(),
-});
+const runnerEnvironment = z.partialRecord(z.enum(PROTECTED_PI_RUNNER_VARIABLES), z.string());
 export type RunnerEnvironment = z.infer<typeof runnerEnvironment>;
 
 const journaledRead = z.strictObject({
@@ -223,7 +227,7 @@ function clean(text: string): string {
 
 function cleanAnswer(text: string): string {
   const answer = clean(text);
-  if (!answer || [...answer].length > MESSAGE_LIMIT)
+  if (!answer || [...answer].length > PROTECTED_PI_MESSAGE_LIMIT)
     throw new Refused("the answer has no fit size");
   return answer;
 }
@@ -401,7 +405,7 @@ export function createProtectedPiDoor(options: ProtectedPiDoorOptions): Protecte
     signal: AbortSignal,
   ): Promise<void> {
     const base = { ...process.env };
-    for (const name of Object.keys(runnerEnvironment.shape)) delete base[name];
+    for (const name of PROTECTED_PI_RUNNER_VARIABLES) delete base[name];
     const reply = await runCommand({
       argv: [...options.runner, "assignment", attempt.turn],
       env: base,
@@ -673,14 +677,14 @@ function createProtectedPiRoute(
   return [
     (req, res, next) => {
       const expected = current();
-      const given = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
-      if (!expected || !matchesLocalCredential(expected, given)) {
+      const given = extractHttpBearerToken(req.headers.authorization);
+      if (!expected || !given || !matchesLocalCredential(expected, given)) {
         res.status(401).json({ error: "Unauthorized" });
         return;
       }
       next();
     },
-    express.json({ limit: "512kb" }),
+    express.json({ limit: PROTECTED_PI_REQUEST_BYTES }),
     async (req, res) => {
       const body = doorBody.safeParse(req.body);
       if (!body.success) {
@@ -712,6 +716,6 @@ export function serveProtectedPiDoor(served: ServedProtectedPiDoor): { close(): 
     directory: join(served.paseoHome, "protected-pi"),
     runtime: new PiCliRuntime({ logger, runtimeSettings: served.providerSettings?.pi }),
   });
-  served.app.post("/api/protected-pi", createProtectedPiRoute(door, served.current));
+  served.app.post(PROTECTED_PI_HTTP_PATH, createProtectedPiRoute(door, served.current));
   return door;
 }

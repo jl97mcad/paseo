@@ -2,16 +2,17 @@ import { request as httpRequest } from "node:http";
 import { urlToHttpOptions } from "node:url";
 import { Command } from "commander";
 import {
+  PROTECTED_PI_HTTP_PATH,
+  PROTECTED_PI_REQUEST_BYTES,
+  PROTECTED_PI_RUNNER_VARIABLES,
   readLocalCredentialForTarget,
   resolvePaseoHome,
   waitForDaemonReady,
 } from "@getpaseo/server/daemon-control";
 import { resolveDaemonTarget } from "../utils/client.js";
 
-const REQUEST_BYTES = 500_000;
 // The runner waits 120 seconds for a start and the daemon 100 for its reader.
 const REPLY_TIMEOUT_MS = 110_000;
-const RUNNER_ENVIRONMENT = ["RUNNER_CONFIG", "RUNNER_SETTINGS", "RUNNER_HOME", "RUNNER_MACHINE"];
 
 export function createProtectedPiCommand(): Command {
   return new Command("protected-pi")
@@ -33,7 +34,7 @@ async function readRequest(): Promise<unknown> {
   for await (const chunk of process.stdin) {
     const bytes = Buffer.from(chunk);
     size += bytes.length;
-    if (size > REQUEST_BYTES) throw new Error("The request is too large");
+    if (size > PROTECTED_PI_REQUEST_BYTES) throw new Error("The request is too large");
     chunks.push(bytes);
   }
   try {
@@ -51,7 +52,7 @@ async function exchange(given: string | undefined): Promise<void> {
   const local = readLocalCredentialForTarget(home, listen);
   if (!local) throw new Error("The daemon's local credential cannot be read");
   const env: Record<string, string> = {};
-  for (const name of RUNNER_ENVIRONMENT) {
+  for (const name of PROTECTED_PI_RUNNER_VARIABLES) {
     const value = process.env[name];
     if (value !== undefined) env[name] = value;
   }
@@ -74,7 +75,7 @@ function post(input: { listen: string; local: string; body: string }): Promise<s
       {
         ...address,
         method: "POST",
-        path: "/api/protected-pi",
+        path: PROTECTED_PI_HTTP_PATH,
         headers: {
           "content-type": "application/json",
           "content-length": Buffer.byteLength(input.body),

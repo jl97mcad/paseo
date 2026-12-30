@@ -16,6 +16,7 @@ import { FakePi, type FakePiSession } from "../agent/providers/pi/test-utils/fak
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
 import { readLocalCredential } from "../local-credential.js";
 import { createProtectedPiDoor, type DoorReply, type ProtectedPiDoor } from "./pi-door.js";
+import { PROTECTED_PI_HTTP_PATH } from "./pi-wire.js";
 import { PROTECTED_PI_TOOL_PREFIX } from "./pi.js";
 
 const logger = pino({ level: "silent" });
@@ -622,7 +623,7 @@ test("a turn on another model than the direct one sends nothing", async () => {
 });
 
 async function post(port: number, authorization: string | null, request: object) {
-  return fetch(`http://127.0.0.1:${port}/api/protected-pi`, {
+  return fetch(`http://127.0.0.1:${port}${PROTECTED_PI_HTTP_PATH}`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -644,6 +645,9 @@ test("the daemon has the door only with the setting, and only for its local cred
   cleanups.push(() => daemon.close());
   expect((await post(daemon.port, null, health)).status).toBe(401);
   expect((await post(daemon.port, bearer(without.paseoHome), health)).status).toBe(401);
+  // The header is read as the rest of the daemon reads it: the credential alone is not enough.
+  const alone = readLocalCredential(daemon.paseoHome)!;
+  expect((await post(daemon.port, alone, health)).status).toBe(401);
   const reply = await post(daemon.port, bearer(daemon.paseoHome), health);
   expect(await reply.json()).toMatchObject({ ok: true, busy: false, ...ROUTE });
 });
