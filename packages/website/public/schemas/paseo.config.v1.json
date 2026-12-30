@@ -112,6 +112,30 @@
         "appendSystemPrompt": {
           "type": "string"
         },
+        "protectedPi": {
+          "description": "Commands of a runner of the same login: the program that says which item a turn has, and the reader of its sources. With both, the daemon serves `paseo protected-pi`. Read at startup.",
+          "type": "object",
+          "properties": {
+            "runner": {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "reader": {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "required": ["runner", "reader"],
+          "additionalProperties": false
+        },
         "terminalProfiles": {
           "type": "array",
           "items": {

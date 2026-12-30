@@ -54,6 +54,8 @@ $PASEO_HOME/
 ├── paseo.pid                            # Daemon PID lock file
 ├── local-credential                     # Per-run local client credential (mode 0600)
 ├── daemon.log                           # Default log file (path configurable)
+├── protected-pi/
+│   └── {attemptId}.json                 # One per protected Pi turn, see protected-pi.md
 ├── agents/
 │   └── {sanitized-cwd}/
 │       └── {agentId}.json               # One file per agent

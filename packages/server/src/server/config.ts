@@ -649,6 +649,7 @@ export function resolveConfigFromPersisted(
     voiceLlmProviderExplicit: voiceLlm.providerExplicit,
     voiceLlmModel: voiceLlm.model,
     agentProviderSettings: extractAgentProviderSettings(settings.providerOverrides),
+    protectedPi: persisted.daemon?.protectedPi,
     log: resolveLogConfigFromEnv(env, persisted),
     configReload: {
       env: { ...env },

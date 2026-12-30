@@ -31,6 +31,11 @@ export { ensurePrivateDirectory } from "./private-files.js";
 export { daemonLaunchEnvironment } from "./config-environment.js";
 export { readLocalCredentialForTarget } from "./local-credential.js";
 export {
+  PROTECTED_PI_HTTP_PATH,
+  PROTECTED_PI_REQUEST_BYTES,
+  PROTECTED_PI_RUNNER_VARIABLES,
+} from "./ci-keeper/pi-wire.js";
+export {
   TerminalCleanupNotConfirmedError,
   retryUnconfirmedTerminalCleanup,
 } from "../terminal/terminal-worker-reaper.js";

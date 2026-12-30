@@ -57,6 +57,7 @@ interface TestPaseoDaemonOptions {
   pluginsEnabled?: PaseoDaemonConfig["pluginsEnabled"];
   builtinPlugins?: BuiltinPluginLoader;
   plugins?: PaseoDaemonConfig["plugins"];
+  protectedPi?: PaseoDaemonConfig["protectedPi"];
 }
 
 export interface TestPaseoDaemon {
@@ -188,6 +189,7 @@ async function prepareTestDaemonConfig(
   const listenPort = options.listenPort ?? 0;
   const config: PaseoDaemonConfig = {
     listen: `${listenHost}:${listenPort}`,
+    protectedPi: options.protectedPi,
     paseoHome,
     daemonVersion: options.daemonVersion,
     desktopManaged: options.desktopManaged,
