@@ -91,9 +91,9 @@ adapter, including refusal and recovery. They cannot establish host isolation.
 
 ## Runner integration
 
-Use HTTPS POST with JSON and a bearer authorization header. The protected
-operator binds the origin to this one seat. The runner adapter is separate.
-Use `/runner` with the following bodies.
+The existing endpoint is the only writer of `conversation.json`. It accepts
+HTTPS POST with JSON and a bearer authorization header, bound by the protected
+operator to this one seat. Use `/runner` with the following bodies.
 
 - `{"op":"health"}` reads the actual provider, profile, model, capacity,
   busy state and holder. Require the configured model and expected holder.
@@ -109,6 +109,65 @@ Persist the ID before dispatch. On a lost reply, check the same ID.
 A refusal or timeout leaves the outcome unknown. Never substitute a fresh
 start or ordinary Paseo launch. The single writer saves a claim before
 dispatch and refuses new work while a claim remains unresolved.
+
+## Trusted runner adapter
+
+`packages/server/src/server/ci-keeper/adapter.ts` translates the runner's single
+JSON exchange into calls on the existing `/runner` endpoint. It keeps the
+configured holder UUID separate from the provider's native thread ID and binds
+them in `adapter.json` beside `conversation.json`. Every call is serialized by a
+local lock and refuses an unknown field or operation, duplicate JSON key,
+invalid UTF-8, replayed nonce, changed payload, foreign ID or second start.
+Replies use the configured identity only after checking the loaded provider
+profile, model, capacity and actual thread; `at`, `disk` and `load` come from a
+fresh host probe on every reply.
+
+Start persists `attempt`, `lease`, `item` and the initial words before asking
+the endpoint to start. The initial words are delivered once as the derived
+journal entry `<attempt>-start` in the same conversation, and the adapter
+reports an active attempt only after that delivery has a receipt. Subsequent
+send IDs and their words are persisted before dispatch; an identical replay
+returns the existing receipt without another turn. History checks both the
+endpoint receipt and the exact `clientMessageId` and text in the conversation
+history. A refused or uncertain call leaves its claim pending and blocks a new
+start or send; the journal retains the provider thread, message order, answers
+and results.
+
+The following operator primitives are still required and are not supplied by
+this repository:
+
+1. A forced-command SSH account with its own key and source restriction, no
+   shell, forwarding, agent or startup hooks. It reads one JSON object to EOF,
+   invokes the adapter and writes stdout with exit zero only for a positive
+   answer. Never pass its stdin to a shell or interpreter.
+2. A fixed authenticated `/runner` client for the adapter, using a verified
+   operator-controlled origin and protected bearer grant (or the in-process
+   endpoint port). No URL, method or credential may come from the runner
+   request. The adapter must call the existing endpoint process, never open a
+   second conversation instance on the same directory.
+3. A host probe for free decimal GB and one-minute load. The default probe reads
+   `statfs` on the adapter directory and `loadavg`; the operator must run the
+   adapter on the provider host or supply a probe that reports that host.
+4. Independent verification of the loaded provider account. The current
+   protected transport reports provider, profile, model, capacity, busy and
+   holder, but no account field. The operator must bind the transport to the
+   fixed work account outside the model and shared account; the adapter can
+   reject only observable profile, model, capacity and thread mismatches.
+5. Same-host locking and private state. The lock uses a pid file in the private
+   directory, so it requires a local filesystem and one host user. Keep
+   `adapter.json` with `conversation.json`; a missing or interrupted journal or
+   lock left by an unknown process needs operator reconciliation, never a fresh
+   start.
+
+Run the adapter tests with:
+
+```sh
+npx vitest run packages/server/src/server/ci-keeper/adapter.test.ts --bail=1
+```
+
+They use a local fixture endpoint, a disposable fake provider and the runner's
+client contract checks. They do not exercise SSH, TLS, native device or a live
+provider.
 
 Run `npx vitest run packages/server/src/server/ci-keeper/conversation.test.ts --bail=1`
 after building the client dependencies. The tests use local fixtures only.
