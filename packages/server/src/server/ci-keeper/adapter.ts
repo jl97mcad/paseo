@@ -2,7 +2,9 @@ import { access, open, readFile, rename, stat, statfs, unlink, writeFile } from 
 import { loadavg } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { id, live, receipt, text, type Receipt } from "./codex.js";
+import { id, live, receipt, type Receipt } from "./codex.js";
+
+import { requestBytes, runnerSend, runnerWords } from "./conversation.js";
 
 const uuid = z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
 const nonce = z.string().regex(/^[0-9a-f]{32}$/);
@@ -37,7 +39,7 @@ const request = z.discriminatedUnion("op", [
     attempt: uuid,
     lease: uuid,
     item: uuid,
-    words: text,
+    words: runnerWords,
   }),
   z.strictObject({
     ...identity,
@@ -48,7 +50,7 @@ const request = z.discriminatedUnion("op", [
     id: uuid,
     attempt: uuid,
     item: uuid,
-    words: text,
+    words: runnerWords,
   }),
   z.strictObject({
     ...identity,
@@ -68,9 +70,9 @@ const binding = z.strictObject({
   lease: uuid,
   item: uuid,
   thread: id.nullable(),
-  words: text,
+  words: runnerWords,
 });
-const delivery = z.strictObject({ id: uuid, attempt: uuid, item: uuid, words: text });
+const delivery = z.strictObject({ id: uuid, attempt: uuid, item: uuid, words: runnerWords });
 type Delivery = z.infer<typeof delivery>;
 const ledger = z.strictObject({
   holder: uuid,
@@ -130,7 +132,6 @@ export interface AdapterOptions {
   now?: () => number;
 }
 
-const MAX_REQUEST_BYTES = 65_536;
 const MAX_REPLY_BYTES = 8192;
 const MAX_NONCES = 4096;
 
@@ -444,13 +445,16 @@ export async function adapter(options: AdapterOptions) {
     return result;
   }
 
-  async function reply(
-    message: Request,
-    state: Ledger,
-    active: boolean,
-    running: boolean,
-    receiptId?: string,
-  ): Promise<string> {
+  async function conversationStatus(bound: Ledger["binding"]) {
+    if (!bound) return "absent";
+    if (!bound.thread) refuse();
+    const current = checkLive(await runHealth(), bound.thread);
+    const last = (await readJournal()).at(-1);
+    if (!last?.result || last.result.holder !== bound.thread) refuse();
+    return current.busy || last.result.state === "running" ? "running" : "idle";
+  }
+
+  async function reply(message: Request, state: Ledger): Promise<string> {
     const disk = await Promise.resolve(probe.diskGb());
     const hostLoad = await Promise.resolve(probe.load());
     const at = Math.floor(now() / 1000);
@@ -464,9 +468,6 @@ export async function adapter(options: AdapterOptions) {
     )
       refuse();
     const bound = state.binding;
-    if (active && !bound) refuse();
-    let status = "absent";
-    if (active) status = running ? "running" : "idle";
     const body: Record<string, unknown> = {
       seat: "ci-keeper",
       holder: options.holder,
@@ -479,14 +480,13 @@ export async function adapter(options: AdapterOptions) {
       at,
       disk,
       load: hostLoad,
-      status,
-      attempt: active ? bound!.attempt : null,
-      lease: active ? bound!.lease : null,
-      item: active ? bound!.item : null,
+      status: await conversationStatus(bound),
+      attempt: bound?.attempt ?? null,
+      lease: bound?.lease ?? null,
+      item: bound?.item ?? null,
     };
     if (message.op === "start" || message.op === "send" || message.op === "history") {
-      if (!receiptId) refuse();
-      body.receipt = receiptId;
+      body.receipt = message.id;
     }
     const answer = JSON.stringify(body);
     if (Buffer.byteLength(answer) > MAX_REPLY_BYTES) refuse();
@@ -496,13 +496,13 @@ export async function adapter(options: AdapterOptions) {
   async function absentReply(message: Request, state: Ledger): Promise<string> {
     if ((await readJournal()).length !== 0) refuse();
     checkLive(await runHealth(), null);
-    return reply(message, state, false, false);
+    return reply(message, state);
   }
 
   async function handleRead(checked: Extract<Request, { op: "health" | "status" }>, state: Ledger) {
     if (!state.binding) return absentReply(checked, state);
-    const current = await reconcileBinding(state);
-    return reply(checked, state, true, current.live.busy || current.initial.state === "running");
+    await reconcileBinding(state);
+    return reply(checked, state);
   }
 
   async function handleStart(checked: Extract<Request, { op: "start" }>, state: Ledger) {
@@ -515,18 +515,19 @@ export async function adapter(options: AdapterOptions) {
         bound.words !== checked.words
       )
         refuse();
-      const current = await reconcileBinding(state);
-      return reply(
-        checked,
-        state,
-        true,
-        current.live.busy || current.initial.state === "running",
-        checked.id,
-      );
+      await reconcileBinding(state);
+      return reply(checked, state);
     }
     if ((await readJournal()).length !== 0) refuse();
     const actual = checkLive(await runHealth(), null);
     if (actual.busy) refuse();
+    // The native thread is unknown until start. Reserve room for the longest valid ID.
+    runnerSend.parse({
+      op: "send",
+      id: initialId(checked.attempt),
+      holder: "x".repeat(96),
+      text: checked.words,
+    });
     state.binding = {
       attempt: checked.attempt,
       lease: checked.lease,
@@ -535,14 +536,8 @@ export async function adapter(options: AdapterOptions) {
       words: checked.words,
     };
     await save(ledgerPath, state);
-    const current = await reconcileBinding(state);
-    return reply(
-      checked,
-      state,
-      true,
-      current.live.busy || current.initial.state === "running",
-      checked.id,
-    );
+    await reconcileBinding(state);
+    return reply(checked, state);
   }
 
   async function handleSend(checked: Extract<Request, { op: "send" }>, state: Ledger) {
@@ -553,8 +548,8 @@ export async function adapter(options: AdapterOptions) {
     if (existing) {
       if (existing.words !== checked.words) refuse();
       await reconcileBinding(state);
-      const result = await ensureDelivery(state, existing);
-      return reply(checked, state, true, result.state === "running", checked.id);
+      await ensureDelivery(state, existing);
+      return reply(checked, state);
     }
     if (state.deliveries.length >= 1022) refuse();
     const current = await reconcileBinding(state);
@@ -571,10 +566,11 @@ export async function adapter(options: AdapterOptions) {
       item: checked.item,
       words: checked.words,
     };
+    runnerSend.parse({ op: "send", id: row.id, holder: bound.thread, text: row.words });
     state.deliveries.push(row);
     await save(ledgerPath, state);
-    const result = await ensureDelivery(state, row);
-    return reply(checked, state, true, result.state === "running", checked.id);
+    await ensureDelivery(state, row);
+    return reply(checked, state);
   }
 
   async function handleHistory(checked: Extract<Request, { op: "history" }>, state: Ledger) {
@@ -582,7 +578,7 @@ export async function adapter(options: AdapterOptions) {
     if (!bound) refuse();
     if (checked.attempt !== bound.attempt || checked.item !== bound.item) refuse();
     if (checked.id === bound.attempt) {
-      const current = await reconcileBinding(state);
+      await reconcileBinding(state);
       const messages = await runHistory();
       if (
         !messages.some(
@@ -593,18 +589,12 @@ export async function adapter(options: AdapterOptions) {
         )
       )
         refuse();
-      return reply(
-        checked,
-        state,
-        true,
-        current.live.busy || current.initial.state === "running",
-        checked.id,
-      );
+      return reply(checked, state);
     }
     const row = state.deliveries.find((entry) => entry.id === checked.id);
     if (!row) refuse();
     await reconcileBinding(state);
-    const result = await ensureDelivery(state, row);
+    await ensureDelivery(state, row);
     const messages = await runHistory();
     if (
       !messages.some(
@@ -615,21 +605,21 @@ export async function adapter(options: AdapterOptions) {
       )
     )
       refuse();
-    return reply(checked, state, true, result.state === "running", checked.id);
+    return reply(checked, state);
   }
 
   async function handle(input: string | Uint8Array): Promise<string> {
     let raw: string;
     if (typeof input === "string") raw = input;
     else {
-      if (input.byteLength > MAX_REQUEST_BYTES) refuse();
+      if (input.byteLength > requestBytes) refuse();
       try {
         raw = new TextDecoder("utf-8", { fatal: true }).decode(input);
       } catch {
         refuse();
       }
     }
-    if (Buffer.byteLength(raw) > MAX_REQUEST_BYTES) refuse();
+    if (Buffer.byteLength(raw) > requestBytes) refuse();
     let checked: Request;
     try {
       checked = request.parse(parseJson(raw));

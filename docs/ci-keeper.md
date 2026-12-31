@@ -127,7 +127,15 @@ the endpoint to start. The initial words are delivered once as the derived
 journal entry `<attempt>-start` in the same conversation, and the adapter
 reports an active attempt only after that delivery has a receipt. Subsequent
 send IDs and their words are persisted before dispatch; an identical replay
-returns the existing receipt without another turn. History checks both the
+returns the existing receipt without another turn. Runner words preserve
+surrounding whitespace. The adapter checks the entire encoded request and
+the prospective endpoint send against the 65,536-byte limit before admission.
+The device and tool text limits are separate. Size the brief and message
+together, including JSON escapes. The runner must fit its final envelope
+before recording a pending delivery.
+
+Every active reply reports the current provider capacity and latest journal
+turn, even when the receipt names an older delivery. History checks both the
 endpoint receipt and the exact `clientMessageId` and text in the conversation
 history. A refused or uncertain call leaves its claim pending and blocks a new
 start or send; the journal retains the provider thread, message order, answers

@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { conversation } from "./conversation.js";
+import { conversation, requestBytes } from "./conversation.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest();
 const issue = () => randomBytes(32).toString("hex");
@@ -68,7 +68,7 @@ export function handler(port: Awaited<ReturnType<typeof endpoint>>) {
       let size = 0;
       for await (const part of req) {
         size += part.length;
-        if (size > 65536) throw new Error();
+        if (size > requestBytes) throw new Error();
         parts.push(part);
       }
       const data = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts));

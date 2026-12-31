@@ -70,7 +70,13 @@ async function fixture(t: { onTestFinished(cb: () => void): void }) {
       assert.equal(params.threadId, state.thread);
       const words = params.input[0]!.text;
       state.turns.push({ id, text: words });
-      return record(id, "answer to " + words);
+      if (words === "Still working") {
+        state.busy = true;
+        const result = { id, holder: state.thread, state: "running" as const };
+        state.receipts.set(id, result);
+        return result;
+      }
+      return record(id, words.length > 8000 ? "Received" : "answer to " + words);
     },
     async status(id) {
       if (state.offline) throw new Error("private provider diagnostic");
@@ -211,6 +217,59 @@ async function fixture(t: { onTestFinished(cb: () => void): void }) {
     },
   };
 }
+
+test("bind exact words including surrounding spaces", async (t) => {
+  const f = await fixture(t);
+  const run = f.client();
+  const attempt = randomUUID();
+  const item = randomUUID();
+  const start = { id: attempt, attempt, lease: attempt, item, words: "Start" };
+  await run.start({ ...start, words: " Start " });
+  await assert.rejects(run.start(start));
+  const send = { id: randomUUID(), attempt, item, words: "  Next  " };
+  await run.send(send);
+  await f.restart();
+  await assert.rejects(f.client().send({ ...send, words: "Next" }));
+  assert.deepEqual(
+    f.state.turns.map((turn) => turn.text),
+    [" Start ", "  Next  "],
+  );
+});
+
+test("old receipts report the current running turn", async (t) => {
+  const f = await fixture(t);
+  const run = f.client();
+  const attempt = randomUUID();
+  const item = randomUUID();
+  const start = { id: attempt, attempt, lease: attempt, item, words: "Start" };
+  await run.start(start);
+  const send = { id: randomUUID(), attempt, item, words: "Next" };
+  await run.send(send);
+  await run.send({ ...send, id: randomUUID(), words: "Still working" });
+  assert.equal((await run.status()).status, "running");
+  assert.equal((await run.history({ id: send.id, attempt, item })).status, "running");
+  assert.equal((await run.send(send)).status, "running");
+  assert.equal((await run.start(start)).status, "running");
+  assert.equal(f.state.turns.length, 3);
+});
+
+test("deliver the full runner message including its envelope across restart", async (t) => {
+  const f = await fixture(t);
+  const run = f.client();
+  const attempt = randomUUID();
+  const item = randomUUID();
+  await run.start({ id: attempt, attempt, lease: attempt, item, words: "Start" });
+  const words = "Heading\n" + "x".repeat(8001) + "\n" + "Instructions".padEnd(545, ".");
+  const send = { id: randomUUID(), attempt, item, words };
+  await run.send(send);
+  await f.restart();
+  assert.equal((await f.client().history({ id: send.id, attempt, item })).receipt, send.id);
+  await f.client().send(send);
+  assert.deepEqual(
+    f.state.turns.map((turn) => turn.text),
+    ["Start", words],
+  );
+});
 
 test("one protected conversation round trip, restart binding and single device chat", async (t) => {
   const f = await fixture(t);

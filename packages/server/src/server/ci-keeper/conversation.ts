@@ -19,22 +19,30 @@ import {
   type ProtectedTransport,
 } from "./codex.js";
 
+export const requestBytes = 65_536;
+export const runnerWords = z
+  .string()
+  .refine((words) => words.trim().length > 0 && Buffer.from(words).toString() === words);
+
 const agentId = "ci-keeper";
 const attempt = z.strictObject({
   id,
   kind: z.enum(["start", "send"]),
-  prompt: text.optional(),
+  prompt: runnerWords.optional(),
   at: z.iso.datetime(),
   result: receipt.optional(),
 });
 const journal = z.strictObject({ attempts: z.array(attempt) });
 type Attempt = z.infer<typeof attempt>;
+export const runnerSend = z
+  .strictObject({ op: z.literal("send"), id, holder: id, text: runnerWords })
+  .refine((body) => Buffer.byteLength(JSON.stringify(body)) <= requestBytes);
 const runner = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("health") }),
   z.strictObject({ op: z.literal("history") }),
   z.strictObject({ op: z.literal("status"), id }),
   z.strictObject({ op: z.literal("start"), id }),
-  z.strictObject({ op: z.literal("send"), id, holder: id, text }),
+  runnerSend,
 ]);
 const chat = z.discriminatedUnion("type", [
   FetchAgentTimelineRequestMessageSchema.pick({ type: true })
